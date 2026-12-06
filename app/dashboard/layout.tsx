@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link, { useLinkStatus } from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { prefetchBookingDependencies } from "@/lib/booking-prefetch";
@@ -55,6 +55,11 @@ const navigationGroups: NavGroup[] = [
 const navigation = navigationGroups.flatMap((group) => group.items);
 const allRoutes = [{ title: "Dashboard", href: "/dashboard" }, ...navigation];
 
+function PendingRouteHint({ title }: { title: string }) {
+  const { pending } = useLinkStatus();
+  return pending ? <span role="status" className="ml-auto text-[10px] text-muted-foreground"><span className="sr-only">Opening {title}. </span>Loading…</span> : null;
+}
+
 function NavItems({ items, pathname }: { items: NavItem[]; pathname: string }) {
   const router = useRouter();
   return (
@@ -64,6 +69,7 @@ function NavItems({ items, pathname }: { items: NavItem[]; pathname: string }) {
                     <SidebarMenuButton isActive={pathname === r.href} render={<Link href={r.href} prefetch={false} onMouseEnter={() => { router.prefetch(r.href); if (r.href === "/dashboard/shipmentBooking") void prefetchBookingDependencies(); }} />} tooltip={r.title}>
             <PssIcon name={r.icon} size="lg" className="shrink-0 opacity-70" />
             <span>{r.title}</span>
+            <PendingRouteHint title={r.title} />
             {pathname === r.href && <ChevronRight className="ml-auto size-3.5 opacity-40" />}
           </SidebarMenuButton>
         </SidebarMenuItem>
