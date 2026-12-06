@@ -68,7 +68,7 @@ assert.match(booking, /PSS-\[A-Za-z0-9-\]/);
 assert.match(booking, /label="Select warehouse"/);
 assert.doesNotMatch(booking, /label="Reuse saved"/);
 assert.doesNotMatch(booking, /Save this (?:consignor|consignee) address/);
-assert.match(booking, /reloadSavedAddressList/);
+assert.match(booking, /loadWarehouses/);
 assert.match(booking, /cache: "no-store"/);
 assert.match(booking, /loadMoreSavedAddresses/);
 assert.match(booking, /savedAddressHasMore/);

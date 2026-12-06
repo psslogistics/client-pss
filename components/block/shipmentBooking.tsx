@@ -313,6 +313,15 @@ export default function ShipmentBooking() {
   // The rendered booking form never reads or writes this state; consignee data
   // is entered directly while the consignor comes exclusively from warehouses.
   const [selectedSavedConsigneeId, setSelectedSavedConsigneeId] = useState("");
+  const [pickupWarehouseSnapshot, setPickupWarehouseSnapshot] = useState<SavedPickup | null>(null);
+  const [deliveryWarehouseSnapshot, setDeliveryWarehouseSnapshot] = useState<SavedPickup | null>(null);
+  const warehouseOptions = useMemo(() => {
+    const pinned = [pickupWarehouseSnapshot, deliveryWarehouseSnapshot].filter((warehouse): warehouse is SavedPickup =>
+      warehouse !== null && (warehouse.id === selectedSavedPickupId || warehouse.id === selectedSavedConsigneeId));
+    const byId = new Map(savedPickups.map((warehouse) => [warehouse.id, warehouse]));
+    for (const warehouse of pinned) if (!byId.has(warehouse.id)) byId.set(warehouse.id, warehouse);
+    return [...byId.values()];
+  }, [savedPickups, pickupWarehouseSnapshot, deliveryWarehouseSnapshot, selectedSavedPickupId, selectedSavedConsigneeId]);
   const [, setSavedConsigneeName] = useState("");
   const [, setIsRenamingConsignee] = useState(false);
   const [savedAddressesError, setSavedAddressesError] = useState("");
@@ -428,6 +437,7 @@ export default function ShipmentBooking() {
         savedAddressPaging.current = { query: normalized, offset: rows.length };
         setSavedAddressHasMore(result.pagination?.has_more === true);
         setSavedPickups(delhiveryWarehouses(mapped));
+        setSavedAddressesError("");
       }).catch((error) => {
         if (sequence !== savedAddressSearchSequence.current) return;
         setSavedAddressesError(`Warehouse search failed: ${getPssErrorDetails(error, "temporarily unavailable").message}`);
@@ -449,6 +459,7 @@ export default function ShipmentBooking() {
       setSavedAddressHasMore(result.pagination?.has_more === true);
       const append = rows.map(savedAddressRecord);
       setSavedPickups((current) => delhiveryWarehouses([...current, ...append]));
+      setSavedAddressesError("");
     }).catch((error) => {
       setSavedAddressesError(`Warehouse pagination failed: ${getPssErrorDetails(error, "temporarily unavailable").message}`);
     }).finally(() => setSavedAddressLoadingMore(false));
@@ -489,7 +500,7 @@ export default function ShipmentBooking() {
   // existing unsaved-address registration path without changing that path.
   useEffect(() => {
     if (!selectedSavedPickupId) return;
-    const saved = savedPickups.find((item) => item.id === selectedSavedPickupId);
+    const saved = warehouseOptions.find((item) => item.id === selectedSavedPickupId);
     if (!saved) return;
     const sameAddress = saved.address.line === pickup.line
       && saved.address.city === pickup.city
@@ -504,11 +515,11 @@ export default function ShipmentBooking() {
         setIsRenamingSaved(false);
       });
     }
-  }, [pickup, pickupPerson, savedPickups, selectedSavedPickupId]);
+  }, [pickup, pickupPerson, warehouseOptions, selectedSavedPickupId]);
 
   useEffect(() => {
     if (!selectedSavedConsigneeId) return;
-    const saved = savedPickups.find((item) => item.id === selectedSavedConsigneeId);
+    const saved = warehouseOptions.find((item) => item.id === selectedSavedConsigneeId);
     if (!saved) return;
     const sameAddress = saved.address.line === delivery.line
       && saved.address.city === delivery.city
@@ -517,7 +528,7 @@ export default function ShipmentBooking() {
       && saved.address.country === delivery.country;
     const sameContact = saved.contact.name === deliveryPerson.name && saved.contact.phone === deliveryPerson.phone;
     if (!sameAddress || !sameContact) queueMicrotask(() => setSelectedSavedConsigneeId(""));
-  }, [delivery, deliveryPerson, savedPickups, selectedSavedConsigneeId]);
+  }, [delivery, deliveryPerson, warehouseOptions, selectedSavedConsigneeId]);
 
   useEffect(() => {
     void pssApi<{ data: Record<string, { available_for_client?: boolean; booking_enabled?: boolean; tracking_enabled?: boolean; label_enabled?: boolean; rate_enabled?: boolean; display_name?: string; health?: string; last_error_code?: string | null }> }>("/v1/client-courier-capabilities")
@@ -719,8 +730,8 @@ export default function ShipmentBooking() {
   // Destination locations are warehouses too. The old separate-consignee
   // /v1/addresses implementation is intentionally disabled so a booking can
   // never save a destination record that the warehouse picker cannot read.
-  const reuseSavedPickup = (id: string) => { const saved = savedPickups.find((item) => item.id === id); if (!saved) return; setSelectedSavedPickupId(id); setSavedName(saved.name); setPickup(saved.address); setPickupPerson(saved.contact); setPickupPinStatus({ state: "idle", message: "" }); if (saved.address.pincode && (!saved.address.city || !saved.address.state)) void lookupPincode("pickup", saved.address.pincode); setBookingNotice(""); setBookingDiagnostic(null); };
-  const reuseSavedConsignee = (id: string) => { const saved = savedPickups.find((item) => item.id === id); if (!saved) return; setSelectedSavedConsigneeId(id); setDelivery(saved.address); setDeliveryPerson(saved.contact); setDeliveryPinStatus({ state: "idle", message: "" }); };
+  const reuseSavedPickup = (id: string) => { const saved = warehouseOptions.find((item) => item.id === id); if (!saved) return; setPickupWarehouseSnapshot(saved); setSelectedSavedPickupId(id); setSavedName(saved.name); setPickup(saved.address); setPickupPerson(saved.contact); setPickupPinStatus({ state: "idle", message: "" }); if (saved.address.pincode && (!saved.address.city || !saved.address.state)) void lookupPincode("pickup", saved.address.pincode); setBookingNotice(""); setBookingDiagnostic(null); };
+  const reuseSavedConsignee = (id: string) => { const saved = warehouseOptions.find((item) => item.id === id); if (!saved) return; setDeliveryWarehouseSnapshot(saved); setSelectedSavedConsigneeId(id); setDelivery(saved.address); setDeliveryPerson(saved.contact); setDeliveryPinStatus({ state: "idle", message: "" }); };
   const confirmDelete = () => {
     if (pendingDelete === "consignor" && selectedSavedPickupId) { void pssApi(`/v1/warehouses/${selectedSavedPickupId}`, { method: "DELETE", headers: { "Idempotency-Key": crypto.randomUUID() } }).then(() => { setSavedPickups((current) => current.filter((saved) => saved.id !== selectedSavedPickupId)); setSelectedSavedPickupId(""); setSavedName(""); setIsRenamingSaved(false); setToast({ message: "Saved consignor address deleted", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The saved consignor address could not be deleted."); setToast({ message: `Saved consignor address could not be deleted: ${details.message}`, tone: "error" }); }); }
     if (pendingDelete === "consignee" && selectedSavedConsigneeId) { void pssApi(`/v1/warehouses/${selectedSavedConsigneeId}`, { method: "DELETE", headers: { "Idempotency-Key": crypto.randomUUID() } }).then(() => { setSavedPickups((current) => current.filter((saved) => saved.id !== selectedSavedConsigneeId)); setSelectedSavedConsigneeId(""); setSavedConsigneeName(""); setIsRenamingConsignee(false); setToast({ message: "Saved delivery warehouse deleted", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The saved delivery warehouse could not be deleted."); setToast({ message: `Saved delivery warehouse could not be deleted: ${details.message}`, tone: "error" }); }); }
@@ -776,10 +787,12 @@ export default function ShipmentBooking() {
       setNotice(kycStatus ? "Complete client verification before booking a shipment." : "Checking client verification. Please wait before continuing.");
       return;
     }
-    const matchedPickupId = selectedSavedPickupId || savedPickups.find((warehouse) => warehouseMatchesForm(warehouse, pickup, pickupPerson))?.id || "";
-    const matchedConsigneeId = selectedSavedConsigneeId || savedPickups.find((warehouse) => warehouseMatchesForm(warehouse, delivery, deliveryPerson))?.id || "";
-    if (matchedPickupId && matchedPickupId !== selectedSavedPickupId) setSelectedSavedPickupId(matchedPickupId);
-    if (matchedConsigneeId && matchedConsigneeId !== selectedSavedConsigneeId) setSelectedSavedConsigneeId(matchedConsigneeId);
+    const matchingPickup = warehouseOptions.find((warehouse) => warehouseMatchesForm(warehouse, pickup, pickupPerson));
+    const matchedPickupId = selectedSavedPickupId || matchingPickup?.id || "";
+    const matchingConsignee = warehouseOptions.find((warehouse) => warehouseMatchesForm(warehouse, delivery, deliveryPerson));
+    const matchedConsigneeId = selectedSavedConsigneeId || matchingConsignee?.id || "";
+    if (matchingPickup && matchedPickupId !== selectedSavedPickupId) { setPickupWarehouseSnapshot(matchingPickup); setSelectedSavedPickupId(matchedPickupId); }
+    if (matchingConsignee && matchedConsigneeId !== selectedSavedConsigneeId) { setDeliveryWarehouseSnapshot(matchingConsignee); setSelectedSavedConsigneeId(matchedConsigneeId); }
     if (!matchedPickupId || !matchedConsigneeId) {
       setNotice(savedPickups.length
         ? "Select both the pickup and delivery warehouses before continuing."
@@ -878,7 +891,7 @@ export default function ShipmentBooking() {
       setBookingNotice("Select both pickup and delivery warehouses before booking. Booking addresses must come from Warehouses.");
       return;
     }
-    const selectedPickupWarehouse = selectedSavedPickupId ? savedPickups.find((item) => item.id === selectedSavedPickupId) : undefined;
+    const selectedPickupWarehouse = selectedSavedPickupId ? warehouseOptions.find((item) => item.id === selectedSavedPickupId) : undefined;
     if (courier.provider.toLowerCase().includes("delhivery") && (!selectedPickupWarehouse || selectedPickupWarehouse.providerStatus !== "active" || !selectedPickupWarehouse.providerReference || !selectedPickupWarehouse.providerName)) {
       setBookingNotice("This pickup warehouse is not verified with Delhivery yet. Open Warehouses, verify it, and try booking again.");
       return;
@@ -1219,7 +1232,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
         {kycStatus?.approved !== true && <div role="alert" className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm"><div><p className="font-semibold text-amber-900 dark:text-amber-100">{kycStatus ? "Client verification is required before booking" : "Checking client verification"}</p><p className="mt-1 text-xs text-amber-800 dark:text-amber-200">{kycStatus ? "Finish the required verification items in Profile & Account. Booking stays disabled until PSS approves them." : "Booking is temporarily unavailable while the verification status loads."}</p>{kycStatus?.missing_fields?.length ? <p className="mt-1 text-xs text-amber-800 dark:text-amber-200">Missing: {kycStatus.missing_fields.join(", ")}</p> : null}</div>{kycStatus && <a href="/dashboard/profileAccountManagement" className="rounded-lg border border-amber-500/40 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-500/10 dark:text-amber-100">Open verification</a>}</div>}
         {savedAddressesError && <div role="alert" className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"><div><p>Warehouses are unavailable right now. Booking is paused until a warehouse can be loaded.</p><p className="mt-1 text-[11px] opacity-80">{savedAddressesError}</p></div><button type="button" onClick={() => void loadWarehouses()} disabled={warehousesLoading} className="shrink-0 rounded-md border border-amber-500/40 px-2.5 py-1.5 font-semibold hover:bg-amber-500/10 disabled:opacity-50">{warehousesLoading ? "Retrying…" : "Retry warehouses"}</button></div>}
         {!warehousesLoading && !savedAddressesError && savedPickups.length === 0 && <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"><p className="font-semibold">No warehouse records are available</p><p className="mt-1">Add the pickup and delivery locations under Warehouses, then select them here. Delhivery verification status is shown on the warehouse record.</p></div>}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2"><PartyFieldsCompact title="Consignor" tone="bg-amber-500/10 text-amber-600" address={pickup} setAddress={setPickup} person={pickupPerson} setPerson={setPickupPerson} pinStatus={pickupPinStatus} onPincodeChange={(value) => void lookupPincode("pickup", value)} onAddressPaste={handleAddressPaste("pickup")} warehouses={savedPickups} selectedWarehouseId={selectedSavedPickupId} onSelectWarehouse={reuseSavedPickup} onSearchWarehouse={searchSavedAddresses} warehouseSearchLoading={savedPickupSearchLoading} onLoadMoreWarehouses={loadMoreSavedAddresses} warehousesHaveMore={savedAddressHasMore} warehousesLoadingMore={savedAddressLoadingMore} /><PartyFieldsCompact title="Consignee" tone="bg-emerald-500/10 text-emerald-600" address={delivery} setAddress={setDelivery} person={deliveryPerson} setPerson={setDeliveryPerson} pinStatus={deliveryPinStatus} onPincodeChange={(value) => void lookupPincode("delivery", value)} onAddressPaste={handleAddressPaste("delivery")} warehouses={savedPickups} selectedWarehouseId={selectedSavedConsigneeId} onSelectWarehouse={reuseSavedConsignee} onSearchWarehouse={searchSavedAddresses} warehouseSearchLoading={savedPickupSearchLoading} onLoadMoreWarehouses={loadMoreSavedAddresses} warehousesHaveMore={savedAddressHasMore} warehousesLoadingMore={savedAddressLoadingMore} /></div>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2"><PartyFieldsCompact title="Consignor" tone="bg-amber-500/10 text-amber-600" address={pickup} setAddress={setPickup} person={pickupPerson} setPerson={setPickupPerson} pinStatus={pickupPinStatus} onPincodeChange={(value) => void lookupPincode("pickup", value)} onAddressPaste={handleAddressPaste("pickup")} warehouses={warehouseOptions} selectedWarehouseId={selectedSavedPickupId} onSelectWarehouse={reuseSavedPickup} onSearchWarehouse={searchSavedAddresses} warehouseSearchLoading={savedPickupSearchLoading} onLoadMoreWarehouses={loadMoreSavedAddresses} warehousesHaveMore={savedAddressHasMore} warehousesLoadingMore={savedAddressLoadingMore} /><PartyFieldsCompact title="Consignee" tone="bg-emerald-500/10 text-emerald-600" address={delivery} setAddress={setDelivery} person={deliveryPerson} setPerson={setDeliveryPerson} pinStatus={deliveryPinStatus} onPincodeChange={(value) => void lookupPincode("delivery", value)} onAddressPaste={handleAddressPaste("delivery")} warehouses={warehouseOptions} selectedWarehouseId={selectedSavedConsigneeId} onSelectWarehouse={reuseSavedConsignee} onSearchWarehouse={searchSavedAddresses} warehouseSearchLoading={savedPickupSearchLoading} onLoadMoreWarehouses={loadMoreSavedAddresses} warehousesHaveMore={savedAddressHasMore} warehousesLoadingMore={savedAddressLoadingMore} /></div>
 
         <section className="rounded-xl border border-border bg-card p-4 shadow-xs">
           <div className="mb-4 flex items-center gap-2"><span className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-500/10 text-violet-600"><FileText className="h-3.5 w-3.5" /></span><div><h2 className="text-sm font-semibold">Shipment documentation</h2><p className="text-xs text-muted-foreground">A Delhivery B2B invoice is required. A Delivery Challan may be added as supplementary documentation.</p></div></div>
