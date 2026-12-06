@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import ts from "typescript";
 import fs from "node:fs";
 
 const source = fs.readFileSync(new URL("../components/block/shipmentBooking.tsx", import.meta.url), "utf8");
@@ -16,3 +18,46 @@ if (source.includes('fetchConsigneeAddresses') || source.includes('consigneeAddr
 if (!source.includes('const delhiveryWarehouses =')) throw new Error("Booking must source both address fields from warehouses");
 if (!source.includes('selectedSavedConsigneeId')) throw new Error("Booking must retain the selected delivery warehouse identity");
 console.log("Client exact warehouse contract passed");
+
+
+const match = source.match(/const loadWarehouses = useCallback\((async \(signal\?: AbortSignal\) => \{[\s\S]*?\n  \}), \[\]\);/);
+assert.ok(match, "read the actual warehouse loader");
+const warehouseLoader = ts.transpileModule(`return (${match[1]});`, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022 },
+}).outputText;
+function makeLoader(fetchWarehouses) {
+  const state = { loading: [], errors: [], notices: [], rows: [], paging: { current: null }, more: null };
+  const loader = new Function(
+    "pssApi", "setWarehousesLoading", "setSavedAddressesError", "setNotice", "setSavedPickups",
+    "savedAddressPaging", "setSavedAddressHasMore", "savedAddressRecord", "delhiveryWarehouses",
+    "getPssErrorDetails", "window", warehouseLoader,
+  )(
+    fetchWarehouses, (value) => state.loading.push(value), (value) => state.errors.push(value),
+    (value) => state.notices.push(value), (value) => state.rows.push(value), state.paging,
+    (value) => { state.more = value; }, (value) => value, (value) => value,
+    (error) => ({ message: error.message }), { setTimeout: (callback) => callback() },
+  );
+  return { loader, state };
+}
+
+let calls = 0;
+const retry = makeLoader(async () => { calls++; throw new Error("fixture unavailable"); });
+await retry.loader();
+assert.equal(calls, 3);
+assert.deepEqual(retry.state.loading, [true, false], "retry button must re-enable after all attempts fail");
+assert.match(retry.state.errors.at(-1), /fixture unavailable/);
+const ok = makeLoader(async () => ({ data: [{ id: "mock-warehouse" }], pagination: { has_more: true } }));
+await ok.loader();
+assert.deepEqual(ok.state.loading, [true, false]);
+assert.deepEqual(ok.state.rows, [[{ id: "mock-warehouse" }]]);
+assert.equal(ok.state.more, true);
+
+const controller = new AbortController();
+const aborted = makeLoader(async (_path, { signal }) => {
+  assert.equal(signal, controller.signal);
+  controller.abort();
+  return { data: [{ id: "must-not-be-rendered" }] };
+});
+await aborted.loader(controller.signal);
+assert.deepEqual(aborted.state.rows, [], "an unmounted booking must not apply the response");
+console.log("Client warehouse loading, retries, and cancellation passed");

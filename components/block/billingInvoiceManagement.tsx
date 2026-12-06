@@ -10,7 +10,7 @@ import { formatDate, localDateInput, shiftLocalDays } from "@/lib/date-format";
 import { billingTotals, isFinanceReviewRecord } from "@/lib/finance-contract";
 import { clientShipmentReference } from "@/lib/client-shipment-reference";
 
-const money = (value: number) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(value);
+const money = (value: number) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 type RecordRow = InvoicePdfRecord & BillingExportRecord;
 const shipmentInvoiceNumber = (row: RecordRow) => isFinanceReviewRecord(row) ? "Needs finance review" : invoiceNumberForLr(row.lr_number);
 const shipmentReference = (row: RecordRow) => isFinanceReviewRecord(row) ? (row.linked_shipment_id == null ? "Unlinked shipment record" : "Provider reference pending") : clientShipmentReference(row, "Pending reference");

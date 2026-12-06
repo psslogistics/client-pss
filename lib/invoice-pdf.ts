@@ -119,10 +119,13 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   const doc = new jsPDF({ unit: "pt", format: [PAGE_W, PAGE_H], putOnlyUsedFonts: true });
   const total = Number(record.amount || 0);
   const taxRate = Number(record.tax_rate ?? 0);
-  const pricingTax = record.pricing?.lines?.find((line) => line.code === "gst")?.amount ?? 0;
-  const tax = Number(record.tax ?? (pricingTax || (taxRate ? total * taxRate / (100 + taxRate) : 0)));
+  const invoiceLines = (record.line_items?.length ? [...record.line_items].sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0)) : record.pricing?.lines ?? []);
+  const splitTax = invoiceLines.filter(line => ["cgst", "sgst", "utgst", "igst"].includes(line.code.toLowerCase()));
+  const aggregateTax = invoiceLines.find(line => line.code.toLowerCase() === "gst");
+  const pricingTax = splitTax.length ? splitTax.reduce((sum, line) => sum + line.amount, 0) : aggregateTax?.amount;
+  const tax = Number(record.tax ?? (pricingTax ?? (taxRate ? total * taxRate / (100 + taxRate) : 0)));
   const base = Math.max(0, total - tax - Number(record.round_off ?? 0));
-  const roundOff = Number(record.round_off ?? (Math.round(total) - total));
+  const roundOff = Number(record.round_off ?? 0);
   const quantity = Number(record.quantity ?? 1);
   const rate = Number(record.rate ?? base / Math.max(quantity, 1));
   const invoiceNumber = invoiceNumberForLr(record.lr_number);
@@ -141,14 +144,14 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   const metaY = 190;
   autoTable(doc, { startY: metaY, head: [["LR / LRN", "Shipment reference", "Route", "Boxes / weight"]], body: [[clean(record.lr_number, "Pending"), publicReference, `${clean(record.origin, "Not provided")} -> ${clean(record.destination, "Not provided")}`, `${record.pieces ?? 1} / ${record.weight_kg ?? "-"} kg`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, styles: { font: "helvetica", fontSize: 8, cellPadding: 6, overflow: "linebreak", minCellHeight: 26, valign: "middle", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [238, 238, 238], textColor: [...INK], fontStyle: "bold" }, columnStyles: { 0: { cellWidth: 82 }, 1: { cellWidth: 122 }, 2: { cellWidth: 251.28 }, 3: { cellWidth: 68, halign: "right" } } });
 
-  const invoiceLines = (record.line_items?.length ? [...record.line_items].sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0)) : record.pricing?.lines ?? []);
+
   const chargeBreakup = invoiceLines.map((item) => `${clientChargeLabel(item.label)}${item.marker ?? ""}: Rs. ${money(item.amount)}`).join("\n");
-  const shipmentDetails = [`Service: ${clean(record.service_description, "B2B COURIER SERVICE")}`, `Consignor: ${clean(record.consignor, "Not provided")}`, `Consignee: ${clean(record.consignee, "Not provided")}`, `Dimensions: ${dimensionsText(record.dimensions)}`].join("\n");
+  const shipmentDetails = [...(record.pricing?.chargeableWeightKg != null ? [`Chargeable weight: ${record.pricing.chargeableWeightKg} kg`] : []), `Service: ${clean(record.service_description, "B2B COURIER SERVICE")}`, `Consignor: ${clean(record.consignor, "Not provided")}`, `Consignee: ${clean(record.consignee, "Not provided")}`, `Dimensions: ${dimensionsText(record.dimensions)}`].join("\n");
   const itemDescription = [shipmentDetails, chargeBreakup].filter(Boolean).join("\n\n");
   const tableY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? metaY + 50) + 14;
   autoTable(doc, { startY: tableY, head: [["#", "Description of services", "HSN/SAC", "Qty", "Rate", "Amount"]], body: [["1", itemDescription, clean(record.hsn_sac, "996812"), String(quantity), `Rs. ${money(rate)}`, `Rs. ${money(base)}`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, rowPageBreak: "auto", styles: { font: "helvetica", fontSize: 8, cellPadding: 7, overflow: "linebreak", minCellHeight: 42, valign: "top", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [24, 24, 24], textColor: 255, fontStyle: "bold", halign: "center" }, columnStyles: { 0: { cellWidth: 24, halign: "center" }, 1: { cellWidth: 247.28 }, 2: { cellWidth: 58, halign: "center" }, 3: { cellWidth: 46, halign: "right" }, 4: { cellWidth: 68, halign: "right" }, 5: { cellWidth: 80, halign: "right" } } });
   const subtotalY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? tableY + 90) + 10;
-  const totals = [["Subtotal", `Rs. ${money(base)}`], ...(tax ? [[`GST @ ${taxRate || "applicable"}%`, `Rs. ${money(tax)}`]] : []), ...(roundOff ? [["Round off", `Rs. ${money(roundOff)}`]] : []), ["Total", `Rs. ${money(total)}`]];
+  const totals = [["Subtotal", `Rs. ${money(base)}`], ...(splitTax.length && Math.round(splitTax.reduce((sum, line) => sum + line.amount, 0) * 100) === Math.round(tax * 100) ? splitTax.map(line => [line.code.toUpperCase(), `Rs. ${money(line.amount)}`]) : tax ? [[taxRate ? `GST @ ${taxRate}%` : "GST", `Rs. ${money(tax)}`]] : []), ...(roundOff ? [["Round off", `Rs. ${money(roundOff)}`]] : []), ["Total", `Rs. ${money(total)}`]];
   autoTable(doc, { startY: subtotalY, body: totals, margin: { left: 330, right: LEFT }, tableWidth: 194, styles: { font: "helvetica", fontSize: 8, cellPadding: 5, lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, columnStyles: { 0: { cellWidth: 100, fontStyle: "bold" }, 1: { cellWidth: 94, halign: "right" } }, didParseCell: (hook) => { if (hook.row.index === totals.length - 1) hook.cell.styles.fontStyle = "bold"; } });
   const totalsBottom = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? subtotalY + 80);
   let lowerY = totalsBottom + 12;

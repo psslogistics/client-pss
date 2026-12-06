@@ -22,15 +22,17 @@ function wordsUnderThousand(value: number): string {
 }
 
 export function amountInWords(value: number) {
-  const rounded = Math.max(0, Math.round(Number.isFinite(value) ? value : 0));
-  if (!rounded) return "Zero Only";
+  const paise = Math.max(0, Math.round((Number.isFinite(value) ? value : 0) * 100));
+  if (!paise) return "Zero Only";
   const groups: Array<[number, string]> = [[10000000, "Crore"], [100000, "Lakh"], [1000, "Thousand"], [1, ""]];
-  let remaining = rounded;
+  let remaining = Math.floor(paise / 100);
   const result: string[] = [];
   for (const [unit, label] of groups) {
     const count = Math.floor(remaining / unit);
     if (count) result.push(`${wordsUnderThousand(count)}${label ? ` ${label}` : ""}`);
     remaining %= unit;
   }
+  if (!result.length) result.push("Zero");
+  if (paise % 100) result.push(`and ${wordsBelowHundred[paise % 100] || wordsUnderThousand(paise % 100)} Paise`);
   return `${result.join(" ")} Only`;
 }

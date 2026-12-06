@@ -29,7 +29,7 @@ const shipmentColumns: { key: ShipmentSortKey; label: string }[] = [
   { key: "eta", label: "ETA" },
   { key: "status", label: "Status" },
 ];
-type ShipmentRow = { id: string; pssTracking: string; trackingQuery: string; courierTracking: string; courierReferenceLabel: string; orderId?: string; pur?: string; lr?: string; masterAwb?: string; boxAwbs: string[]; providerBookingId?: string; providerPickupId?: string; providerSyncStatus?: string; providerFailureReason?: string; consignor: string; consignorAddress?: string; consignee: string; consigneeAddress?: string; courier: string; status: Exclude<ShipmentStatus, "All" | "Active">; nextAction: string; pieces: number; weight: string; weightSource?: string; eta: string; booked: string; podDocumentId?: string; invoiceDocumentId?: string };
+type ShipmentRow = { id: string; pssTracking: string; trackingQuery: string; courierTracking: string; courierReferenceLabel: string; orderId?: string; pur?: string; lr?: string; masterAwb?: string; boxAwbs: string[]; dimensionsJson?: string; providerBookingId?: string; providerPickupId?: string; providerSyncStatus?: string; providerFailureReason?: string; consignor: string; consignorAddress?: string; consignee: string; consigneeAddress?: string; courier: string; status: Exclude<ShipmentStatus, "All" | "Active">; nextAction: string; pieces: number; weight: string; weightSource?: string; eta: string; booked: string; podDocumentId?: string; invoiceDocumentId?: string };
 
 const statuses: ShipmentStatus[] = ["All", "Active", "Booked", "In Transit", "Out for Delivery", "Delivered", "Delayed", "Exception", "Returned", "Cancelled"];
 const activeStatuses = new Set(["Booked", "In Transit", "Out for Delivery", "Delayed", "Exception"]);
@@ -54,6 +54,31 @@ const parseBoxAwbs = (value: unknown): string[] => {
   } catch {
     return [];
   }
+};
+const dimensionsForExport = (value: unknown) => {
+  if (typeof value !== "string" || !value.trim()) return "";
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return "";
+    return parsed.map((item) => {
+      if (!item || typeof item !== "object") return "";
+      const row = item as Record<string, unknown>;
+      const quantity = Number(row.quantity ?? row.box_count ?? row.pieces ?? 1);
+      const length = row.length ?? row.length_cm;
+      const width = row.width ?? row.width_cm ?? row.breadth;
+      const height = row.height ?? row.height_cm;
+      const unit = textValue(row.unit ?? row.dimension_unit) || "cm";
+      if (![length, width, height].every((part) => Number.isFinite(Number(part)) && Number(part) > 0)) return "";
+      return `${Number.isFinite(quantity) && quantity > 0 ? quantity : 1} × ${length} × ${width} × ${height} ${unit}`;
+    }).filter(Boolean).join("; ");
+  } catch {
+    return "";
+  }
+};
+const csvCell = (value: unknown) => {
+  const raw = String(value ?? "");
+  const safe = typeof value === "string" && /^[\s\u0000-\u001f]*[=+\-@＝＋－＠]/u.test(raw) ? "'" + raw : raw;
+  return '"' + safe.replaceAll('"', '""') + '"';
 };
 const shipmentReferences = (row: Record<string, unknown>) => {
   const lr = textValue(row.lr_number);
@@ -85,7 +110,7 @@ const canCancelShipment = (row: ShipmentRow) => row.status === "Booked" || row.s
 const statusStyles: Record<ShipmentRow["status"], string> = {
   Booked: "bg-blue-500/10 text-blue-700 dark:text-blue-300", "In Transit": "bg-sky-500/10 text-sky-700 dark:text-sky-300", "Out for Delivery": "bg-amber-500/10 text-amber-700 dark:text-amber-300", Delivered: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", Delayed: "bg-amber-500/10 text-amber-700 dark:text-amber-300", Exception: "bg-destructive/10 text-destructive", Returned: "bg-violet-500/10 text-violet-700 dark:text-violet-300", Cancelled: "bg-muted text-muted-foreground",
 };
-const mapShipmentRow = (row: Record<string, unknown>): ShipmentRow => { const reference = shipmentReferences(row); const internalId = String(row.id ?? ""); const displayReference = reference.value || "Awaiting LR"; const trackingQuery = internalId; const providerStatus = latestTrackingStatus(row.tracking_events); const effectiveSourceStatus = providerStatus || row.status; const status = isDelayedShipment(row.edd, effectiveSourceStatus) ? "Delayed" : mapStatus(effectiveSourceStatus); const providerSyncStatus = textValue(row.provider_sync_status) || undefined; const origin = String(row.origin ?? "Not provided"); const destination = String(row.destination ?? row.consignee ?? "Not provided"); const consignor = clientAddressDetails(row.origin_address_json, origin); const consignee = clientAddressDetails(row.destination_address_json, destination); const providerWeight = Number(row.weight_override_kg); const declaredWeight = Number(row.total_weight_kg ?? 0); const effectiveWeight = Math.max(20, declaredWeight, Number.isFinite(providerWeight) && providerWeight > 0 ? providerWeight : 0); const weightSource = textValue(row.weight_source) || "booking"; return { id: internalId, pssTracking: displayReference, trackingQuery, courierTracking: reference.providerReference, courierReferenceLabel: reference.label, orderId: reference.orderId || undefined, pur: reference.pur || undefined, lr: reference.lr || undefined, masterAwb: reference.masterAwb || undefined, boxAwbs: parseBoxAwbs(row.box_awbs_json), providerBookingId: textValue(row.provider_booking_id) || undefined, providerPickupId: textValue(row.provider_pickup_id) || undefined, providerSyncStatus, providerFailureReason: textValue(row.provider_failure_reason) || undefined, consignor: consignor.name, consignorAddress: consignor.address || undefined, consignee: consignee.name, consigneeAddress: consignee.address || undefined, courier: publicCourierName(row.provider, row.account_name), status, nextAction: nextActionFor(status, providerSyncStatus, Boolean(reference.providerReference)), pieces: Number(row.pieces ?? 1), weight: `${effectiveWeight} kg`, weightSource, eta: formatDate(row.edd), booked: formatDate(row.created_at), podDocumentId: textValue(row.pod_document_id) || undefined, invoiceDocumentId: textValue(row.invoice_document_id) || undefined }; };
+const mapShipmentRow = (row: Record<string, unknown>): ShipmentRow => { const reference = shipmentReferences(row); const internalId = String(row.id ?? ""); const displayReference = reference.value || "Awaiting LR"; const trackingQuery = internalId; const providerStatus = latestTrackingStatus(row.tracking_events); const effectiveSourceStatus = providerStatus || row.status; const status = isDelayedShipment(row.edd, effectiveSourceStatus) ? "Delayed" : mapStatus(effectiveSourceStatus); const providerSyncStatus = textValue(row.provider_sync_status) || undefined; const origin = String(row.origin ?? "Not provided"); const destination = String(row.destination ?? row.consignee ?? "Not provided"); const consignor = clientAddressDetails(row.origin_address_json, origin); const consignee = clientAddressDetails(row.destination_address_json, destination); const providerWeight = Number(row.weight_override_kg); const declaredWeight = Number(row.total_weight_kg ?? 0); const effectiveWeight = Math.max(20, declaredWeight, Number.isFinite(providerWeight) && providerWeight > 0 ? providerWeight : 0); const weightSource = textValue(row.weight_source) || "booking"; return { id: internalId, pssTracking: displayReference, trackingQuery, courierTracking: reference.providerReference, courierReferenceLabel: reference.label, orderId: reference.orderId || undefined, pur: reference.pur || undefined, lr: reference.lr || undefined, masterAwb: reference.masterAwb || undefined, boxAwbs: parseBoxAwbs(row.box_awbs_json), dimensionsJson: textValue(row.dimensions_json) || undefined, providerBookingId: textValue(row.provider_booking_id) || undefined, providerPickupId: textValue(row.provider_pickup_id) || undefined, providerSyncStatus, providerFailureReason: textValue(row.provider_failure_reason) || undefined, consignor: consignor.name, consignorAddress: consignor.address || undefined, consignee: consignee.name, consigneeAddress: consignee.address || undefined, courier: publicCourierName(row.provider, row.account_name), status, nextAction: nextActionFor(status, providerSyncStatus, Boolean(reference.providerReference)), pieces: Number(row.pieces ?? 1), weight: `${effectiveWeight} kg`, weightSource, eta: formatDate(row.edd), booked: formatDate(row.created_at), podDocumentId: textValue(row.pod_document_id) || undefined, invoiceDocumentId: textValue(row.invoice_document_id) || undefined }; };
 
 export default function AllShipments() {
   const router = useRouter();
@@ -164,6 +189,14 @@ export default function AllShipments() {
     return sort.direction === "asc" ? comparison : -comparison;
   });
   const selectedRows = filtered.filter((row) => selectedIds.has(row.id));
+  const downloadShipmentData = () => {
+    if (!selectedRows.length) return;
+    const headers = ["pss_tracking", "consignor", "consignee", "pieces", "weight_kg", "dimensions", "box_awbs", "status"];
+    const lines = [headers, ...selectedRows.map((row) => [row.pssTracking, row.consignor, row.consignee, row.pieces, row.weight.replace(/\s*kg$/i, ""), dimensionsForExport(row.dimensionsJson), row.boxAwbs.join("; "), row.status])].map((line) => line.map(csvCell).join(","));
+    const blob = new Blob(["\uFEFF", lines.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = "pss-shipments.csv"; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 500);
+    setNotice(`${selectedRows.length} shipment${selectedRows.length === 1 ? "" : "s"} exported.`);
+  };
   const cancellableRows = selectedRows.filter(canCancelShipment);
   const deletableRows = selectedRows.filter(canDeleteShipment);
   const allVisibleSelected = filtered.length > 0 && filtered.every((row) => selectedIds.has(row.id));
@@ -277,6 +310,7 @@ export default function AllShipments() {
   if (loading && !rows.length) return <div className="flex h-[calc(100dvh-6.5rem)] min-h-0 w-full flex-col gap-3" role="status" aria-label="Loading shipments" aria-busy="true"><SkeletonInput /><Skeleton className="h-11 w-full rounded-xl" /><SkeletonText className="w-96" /><SkeletonTable rows={8} columns={10} className="min-h-0 flex-1" /></div>;
 
   return <div className="flex h-[calc(100dvh-6.5rem)] min-h-0 w-full flex-col gap-3 overflow-hidden">
+    <button type="button" onClick={downloadShipmentData} disabled={!selectedRows.length} className="self-start rounded-md border border-border px-2 py-1 text-xs font-semibold hover:bg-accent disabled:opacity-50">Download shipment data</button>
     <div className="relative flex min-w-0 items-center rounded-lg border border-input bg-background focus-within:border-primary focus-within:ring-4 focus-within:ring-primary/10"><Search className="ml-3 size-4 shrink-0 text-muted-foreground" /><input aria-label="Search all shipments" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search shipments, references, customers, or cities…" className="h-10 min-w-0 flex-1 bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground/70" />{query && <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="mr-2 rounded p-1 text-muted-foreground hover:bg-accent"><X className="size-3.5" /></button>}</div>
     <div className="flex min-h-0 overflow-x-auto rounded-xl border border-border bg-muted/40 p-1" role="tablist" aria-label="Shipment status filters">{statuses.map((item) => <button key={item} type="button" role="tab" aria-selected={status === item} onClick={() => setStatus(item)} className={cn("inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition", status === item ? "bg-background text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:bg-background/70 hover:text-foreground")}><span>{item}</span><span className={cn("text-[11px] tabular-nums", status === item ? "text-primary" : "text-muted-foreground/80")}>{counts[item]}</span></button>)}</div>
     <p className="-mt-1 px-1 text-[11px] text-muted-foreground">Active is a rollup of open statuses and overlaps with Booked, In Transit, Exception, and other active categories; use All for the mutually exclusive total.</p>

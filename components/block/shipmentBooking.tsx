@@ -1,4 +1,5 @@
 "use client";
+import { columnName } from "@/lib/xlsx";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -33,6 +34,9 @@ type RiskType = "owner" | "carrier";
 type BulkShipment = {
   id: string;
   sourceRow: number;
+  boxLengthCm: string;
+  boxWidthCm: string;
+  boxHeightCm: string;
   from: string;
   to: string;
   consignor: string;
@@ -68,7 +72,7 @@ type ChallanData = { number: string; date: string; seller: string; buyer: string
 type ShipmentDetails = { description: string; weight: string; pieces: string; value: string };
 type BoxDimension = { length: string; width: string; height: string; boxCount: string };
 type PreparedInvoice = { key: string; name: string; content_type: string; body_base64: string; object_key?: string };
-type PssQuote = { quote_id: string; total: number; subtotal: number; gst: number; chargeableWeightKg: number; lane: string; lines: Array<{ code: string; label: string; amount: number; marker?: "*" }> };
+type PssQuote = { quote_id: string; total: number; subtotal: number; gst: number; chargeableWeightKg: number; lane: string; pricing_matrix_fallback?: boolean; pricing_matrix_scope?: string; lines: Array<{ code: string; label: string; amount: number; marker?: "*" }> };
 const emptyAddress: Address = { line: "", city: "", state: "", pincode: "", country: "India" };
 const emptyContact: Contact = { name: "", phone: "", email: "" };
 const cleanSavedAddressLine = (value: unknown) => String(value ?? "").trim().replace(/^,?\s*\d{10}\s*,\s*/u, "").replace(/^,\s*/u, "").trim();
@@ -90,10 +94,6 @@ const dedupeSavedAddresses = (rows: SavedPickup[]) => { const seen = new Set<str
 // permits a Delhivery manifest after the warehouse has an explicit active
 // provider status and provider identity.
 const delhiveryWarehouses = (rows: SavedPickup[]) => dedupeSavedAddresses(rows);
-const savedAddressOptionLabel = (saved: SavedPickup) => {
-  const state = saved.providerStatus && saved.providerStatus !== "active" ? ` · ${saved.providerStatus}` : "";
-  return `${saved.providerName && saved.providerName !== saved.name ? `${clientSavedAddressName(saved.name)} · Delhivery: ${saved.providerName}` : clientSavedAddressName(saved.name)}${state}`;
-};
 const normalizeWarehouseMatch = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
 const warehouseMatchesForm = (warehouse: SavedPickup, address: Address, contact: Contact) =>
   normalizeWarehouseMatch(warehouse.address.line) === normalizeWarehouseMatch(address.line)
@@ -117,7 +117,16 @@ const allCouriers = [
   { id: "delhivery", provider: "delhivery", name: "DELHIVERY", service: "PSS rate card applied at booking", eta: "", rate: "PSS pricing", confidence: 0, accountName: "", accountCode: "other", accountId: "", health: "unknown", lastError: "", accent: "bg-violet-500/10 text-violet-600" },
 ];
 const EWAY_THRESHOLD = 50000;
-const bulkHeaders = ["from", "to", "origin_city", "origin_state", "origin_pincode", "destination_city", "destination_state", "destination_pincode", "consignor", "consignee", "consignor_phone", "consignee_phone", "description", "weight_kg", "pieces", "shipment_value", "invoice_available", "payment_mode", "cod_amount", "eway_bill_available", "dc_number", "dc_date", "dc_seller", "dc_buyer", "dc_value", "dc_reason"];
+const bulkHeaders = ["from", "to", "origin_city", "origin_state", "origin_pincode", "destination_city", "destination_state", "destination_pincode", "consignor", "consignee", "consignor_phone", "consignee_phone", "description", "weight_kg", "pieces", "shipment_value", "invoice_available", "payment_mode", "cod_amount", "eway_bill_available", "dc_number", "dc_date", "dc_seller", "dc_buyer", "dc_value", "dc_reason", "box_length_cm", "box_width_cm", "box_height_cm"];
+
+function bulkPackageFields(row: BulkShipment) {
+  const pieces = Number(row.pieces);
+  const length = Number(row.boxLengthCm);
+  const width = Number(row.boxWidthCm);
+  const height = Number(row.boxHeightCm);
+  const dimensions = row.boxLengthCm ? [{ length, width, height, quantity: pieces }] : [];
+  return { pieces, dimensions, volumetric_weight_kg: length * width * height * pieces / 5000 };
+}
 
 const csvRows = (text: string) => text.trim().split(/\r?\n/).map((line) => line.split(/,(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)/).map((cell) => cell.trim().replace(/^\"|\"$/g, "")));
 const makeBulkRows = (rows: string[][]): BulkShipment[] => {
@@ -130,9 +139,11 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
     const to = get("to");
     const destinationPincode = get("destination_pincode");
     const paymentMode = get("payment_mode").toLowerCase() === "cod" ? "COD" : "Prepaid";
+    const sizes = ["box_length_cm", "box_width_cm", "box_height_cm"].map(get);
     const invoiceValue = get("invoice_available").toLowerCase();
     const paymentValue = get("payment_mode").toLowerCase();
     const errors = [
+      ...(sizes.some(Boolean) && !sizes.every(size => Number.isFinite(Number(size)) && Number(size) > 0) ? ["Enter all three box dimensions in cm or leave them all blank"] : []),
       ...(!from ? ["From address is missing"] : []),
       ...(!to ? ["To address is missing"] : []),
       ...(!get("origin_city") ? ["Origin city is missing"] : []),
@@ -144,9 +155,9 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
       ...(!validPhone(normalizePhone(get("consignor_phone"))) ? ["Consignor phone is invalid"] : []),
       ...(!validPhone(normalizePhone(get("consignee_phone"))) ? ["Consignee phone is invalid"] : []),
       ...(!get("description") ? ["Shipment description is missing"] : []),
-      ...(!get("weight_kg") || Number(get("weight_kg")) <= 0 ? ["Weight must be greater than 0"] : []),
-      ...(!get("pieces") || Number(get("pieces")) < 1 ? ["Pieces must be at least 1"] : []),
-      ...(!get("shipment_value") || Number(get("shipment_value")) <= 0 ? ["Shipment value must be greater than 0"] : []),
+      ...(!Number.isFinite(Number(get("weight_kg"))) || Number(get("weight_kg")) <= 0 ? ["Weight must be greater than 0"] : []),
+      ...(!Number.isSafeInteger(Number(get("pieces"))) || Number(get("pieces")) < 1 || Number(get("pieces")) > 10000 ? ["Pieces must be a whole number from 1 to 10,000"] : []),
+      ...(!Number.isFinite(Number(get("shipment_value"))) || Number(get("shipment_value")) <= 0 ? ["Shipment value must be greater than 0"] : []),
       ...(!/^\d{6}$/.test(get("origin_pincode")) ? ["Origin PIN code must be 6 digits"] : []),
       ...(!/^\d{6}$/.test(destinationPincode) ? ["Destination PIN code must be 6 digits"] : []),
       ...(!["yes", "no"].includes(invoiceValue) ? ["invoice_available must be yes or no"] : []),
@@ -155,7 +166,7 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
       ...(Number(get("shipment_value")) >= EWAY_THRESHOLD ? ["This value requires an E-Way Bill number and file; bulk upload cannot attach those documents. Book this shipment individually."] : []),
     ];
     const key = `${from.toLowerCase()}|${to.toLowerCase()}|${get("description").toLowerCase()}|${get("dc_number").toLowerCase()}`;
-    if (!unique.has(key)) unique.set(key, { id: `bulk-${rowIndex + 1}`, sourceRow: rowIndex + 2, from, to, consignor: get("consignor"), consignee: get("consignee"), consignorPhone: normalizePhone(get("consignor_phone")), consigneePhone: normalizePhone(get("consignee_phone")), description: get("description"), weight: get("weight_kg"), pieces: get("pieces"), shipmentValue: get("shipment_value"), originPincode: get("origin_pincode"), destinationPincode, originCity: get("origin_city"), originState: get("origin_state"), destinationCity: get("destination_city"), destinationState: get("destination_state"), invoiceAvailable: invoiceValue === "yes", invoice: null, courier: "delhivery", paymentMode, codAmount: get("cod_amount"), dcNumber: get("dc_number"), dcDate: get("dc_date"), dcSeller: get("dc_seller"), dcBuyer: get("dc_buyer"), dcValue: get("dc_value"), dcReason: get("dc_reason"), ewayBill: null, ewayBillAvailable: get("eway_bill_available").toLowerCase() === "yes", errors });
+    if (!unique.has(key)) unique.set(key, { id: `bulk-${rowIndex + 1}`, sourceRow: rowIndex + 2, boxLengthCm: sizes[0], boxWidthCm: sizes[1], boxHeightCm: sizes[2], from, to, consignor: get("consignor"), consignee: get("consignee"), consignorPhone: normalizePhone(get("consignor_phone")), consigneePhone: normalizePhone(get("consignee_phone")), description: get("description"), weight: get("weight_kg"), pieces: get("pieces"), shipmentValue: get("shipment_value"), originPincode: get("origin_pincode"), destinationPincode, originCity: get("origin_city"), originState: get("origin_state"), destinationCity: get("destination_city"), destinationState: get("destination_state"), invoiceAvailable: invoiceValue === "yes", invoice: null, courier: "delhivery", paymentMode, codAmount: get("cod_amount"), dcNumber: get("dc_number"), dcDate: get("dc_date"), dcSeller: get("dc_seller"), dcBuyer: get("dc_buyer"), dcValue: get("dc_value"), dcReason: get("dc_reason"), ewayBill: null, ewayBillAvailable: get("eway_bill_available").toLowerCase() === "yes", errors });
     else { const existing = unique.get(key); if (existing) existing.errors = [...existing.errors, `Duplicate shipment row ${rowIndex + 2} was merged`]; }
   });
   return [...unique.values()];
@@ -204,7 +215,7 @@ const zipStore = (files: { name: string; content: string }[]) => {
 const xmlEscape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const downloadBulkTemplate = () => {
   const sample: string[] = [];
-  const rowXml = (values: string[], row: number) => `<row r="${row}">${values.map((value, index) => `<c r="${String.fromCharCode(65 + index)}${row}" t="inlineStr"><is><t>${xmlEscape(value)}</t></is></c>`).join("")}</row>`;
+  const rowXml = (values: string[], row: number) => `<row r="${row}">${values.map((value, index) => `<c r="${columnName(index)}${row}" t="inlineStr"><is><t>${xmlEscape(value)}</t></is></c>`).join("")}</row>`;
   const workbook = zipStore([{ name: "[Content_Types].xml", content: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>` }, { name: "_rels/.rels", content: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` }, { name: "xl/workbook.xml", content: `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Shipments" sheetId="1" r:id="rId1"/></sheets></workbook>` }, { name: "xl/_rels/workbook.xml.rels", content: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>` }, { name: "xl/worksheets/sheet1.xml", content: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml(bulkHeaders, 1)}${rowXml(sample, 2)}</sheetData></worksheet>` }]);
   downloadBinary("pss-bulk-shipment-template.xlsx", workbook, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
 };
@@ -296,15 +307,14 @@ export default function ShipmentBooking() {
   const [savedPickups, setSavedPickups] = useState<SavedPickup[]>([]);
   const [warehousesLoading, setWarehousesLoading] = useState(true);
   const [selectedSavedPickupId, setSelectedSavedPickupId] = useState("");
-  const [savedName, setSavedName] = useState("");
-  const [isRenamingSaved, setIsRenamingSaved] = useState(false);
+  const [, setSavedName] = useState("");
+  const [, setIsRenamingSaved] = useState(false);
   // Legacy saved-consignee state is retained only for rollback compatibility.
   // The rendered booking form never reads or writes this state; consignee data
   // is entered directly while the consignor comes exclusively from warehouses.
-  const [savedConsignees, setSavedConsignees] = useState<SavedPickup[]>([]);
   const [selectedSavedConsigneeId, setSelectedSavedConsigneeId] = useState("");
-  const [savedConsigneeName, setSavedConsigneeName] = useState("");
-  const [isRenamingConsignee, setIsRenamingConsignee] = useState(false);
+  const [, setSavedConsigneeName] = useState("");
+  const [, setIsRenamingConsignee] = useState(false);
   const [savedAddressesError, setSavedAddressesError] = useState("");
   const [savedPickupSearchLoading, setSavedPickupSearchLoading] = useState(false);
   const [savedAddressHasMore, setSavedAddressHasMore] = useState(false);
@@ -320,9 +330,9 @@ export default function ShipmentBooking() {
   const [singleSubmitting, setSingleSubmitting] = useState(false);
   const [singleProviderPending, setSingleProviderPending] = useState(false);
   const [bookingPhase, setBookingPhase] = useState<"idle" | "validating" | "saving_documents" | "submitting">("idle");
-  const [providerReadiness, setProviderReadiness] = useState<"idle" | "checking" | "ready" | "error">("idle");
+  const [, setProviderReadiness] = useState<"idle" | "checking" | "ready" | "error">("idle");
   const [providerReadinessError, setProviderReadinessError] = useState("");
-  const [providerReadinessRetry, setProviderReadinessRetry] = useState(0);
+  const [, setProviderReadinessRetry] = useState(0);
   const providerReadinessFingerprint = useRef("");
   const providerReadinessRequest = useRef(0);
   const [providerHealth, setProviderHealth] = useState<Record<string, { health?: string; last_error_code?: string | null }>>({});
@@ -371,13 +381,16 @@ export default function ShipmentBooking() {
     if (savedAddressSearchTimer.current) window.clearTimeout(savedAddressSearchTimer.current);
   }, []);
 
-  const loadWarehouses = useCallback(async () => {
+  const loadWarehouses = useCallback(async (signal?: AbortSignal) => {
     setWarehousesLoading(true);
     setSavedAddressesError("");
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        const warehouseResult = await pssApi<{ data: Array<Record<string, string>>; pagination?: { has_more?: boolean } }>("/v1/warehouses?limit=50&offset=0", { cache: "no-store" });
+        if (signal?.aborted) return;
+        const warehouseResult = await pssApi<{ data: Array<Record<string, string>>; pagination?: { has_more?: boolean } }>("/v1/warehouses?limit=50&offset=0", { cache: "no-store", signal });
+        if (signal?.aborted) return;
+        setWarehousesLoading(false);
         const rows = warehouseResult.data ?? [];
         setSavedPickups(delhiveryWarehouses(rows.map(savedAddressRecord)));
         savedAddressPaging.current = { query: "", offset: rows.length };
@@ -385,17 +398,21 @@ export default function ShipmentBooking() {
         setSavedAddressesError("");
         return;
       } catch (error) {
+        if (signal?.aborted) return;
         lastError = error;
         if (attempt < 2) await new Promise((resolve) => window.setTimeout(resolve, 350 * (attempt + 1)));
       }
     }
+    setWarehousesLoading(false);
     const message = `Warehouses are unavailable: ${getPssErrorDetails(lastError, "temporarily unavailable").message}`;
     setSavedAddressesError(message);
     setNotice(message);
   }, []);
 
   useEffect(() => {
-    void loadWarehouses();
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => { void loadWarehouses(controller.signal); }, 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
   }, [loadWarehouses]);
 
   const searchSavedAddresses = useCallback((query: string) => {
@@ -437,21 +454,15 @@ export default function ShipmentBooking() {
     }).finally(() => setSavedAddressLoadingMore(false));
   }, [savedAddressHasMore, savedAddressLoadingMore]);
 
-  const reloadSavedAddressList = useCallback(async (_kind: "pickup" | "consignee" = "pickup") => {
-    const result = await pssApi<{ data: Array<Record<string, string>>; pagination?: { has_more?: boolean } }>("/v1/warehouses?limit=50&offset=0", { cache: "no-store" });
-    const mapped = dedupeSavedAddresses((result.data ?? []).map(savedAddressRecord));
-    savedAddressPaging.current = { query: "", offset: (result.data ?? []).length };
-    setSavedAddressHasMore(result.pagination?.has_more === true);
-    setSavedPickups(delhiveryWarehouses(mapped));
-    return mapped;
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
     const supabase = createClient();
     const activeCache = readActiveClientVerificationCache();
-    if (activeCache?.fresh) setKycStatus(activeCache.value);
     void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      if (activeCache?.fresh) setKycStatus(activeCache.value);
       const { data: { session } } = await supabase.auth.getSession();
       const userId = session?.user.id;
       const cached = userId ? readClientVerificationCache(userId) : null;
@@ -570,6 +581,7 @@ export default function ShipmentBooking() {
         provider_account_id: courier?.accountId || undefined,
         account_code: courier?.accountCode || "other",
         actual_weight_kg: Number(shipmentDetails.weight) || 1,
+         dimensions,
         volumetric_weight_kg: volumetricWeight,
         invoice_value: Number(shipmentDetails.value) || 0,
         origin_pincode: pickup.pincode,
@@ -610,6 +622,7 @@ export default function ShipmentBooking() {
           provider_account_id: courier.accountId || undefined,
           account_code: courier.accountCode || "other",
           actual_weight_kg: Number(shipmentDetails.weight) || 1,
+           dimensions,
           volumetric_weight_kg: volumetricWeight,
           declared_value: Number(shipmentDetails.value) || 0,
           origin_pincode: pickup.pincode,
@@ -618,6 +631,7 @@ export default function ShipmentBooking() {
           provider_managed: true,
           pieces: Number(shipmentDetails.pieces) || 1,
           payment_mode: paymentMode.toLowerCase(),
+          cod_amount: paymentMode === "COD" ? Number(codAmount) || 0 : 0,
           risk_type: riskType,
         }),
       });
@@ -635,7 +649,7 @@ export default function ShipmentBooking() {
        setCourierQuoteErrors(errors);
     });
     return () => { cancelled = true; };
-  }, [showReview, accountPolicies, providerHealth, couriers, selectedCourier, reviewQuote, pickup.pincode, delivery.pincode, shipmentDetails.weight, shipmentDetails.value, shipmentDetails.pieces, boxDimensions, riskType]);
+  }, [showReview, accountPolicies, providerHealth, couriers, selectedCourier, reviewQuote, pickup.pincode, delivery.pincode, shipmentDetails.weight, shipmentDetails.value, shipmentDetails.pieces, boxDimensions, riskType, paymentMode, codAmount]);
 
   useEffect(() => {}, []);
   useEffect(() => {
@@ -666,7 +680,8 @@ export default function ShipmentBooking() {
               provider_account_id: courier?.accountId || undefined,
               account_code: courier?.accountCode || "other",
               actual_weight_kg: Number(row.weight) || 1,
-              volumetric_weight_kg: 0,
+            dimensions: bulkPackageFields(row).dimensions,
+              volumetric_weight_kg: bulkPackageFields(row).volumetric_weight_kg,
               invoice_value: Number(row.shipmentValue) || 0,
               origin_pincode: row.originPincode,
               destination_pincode: row.destinationPincode,
@@ -701,32 +716,11 @@ export default function ShipmentBooking() {
     return () => { clippingParent.style.overflow = previousOverflow; if (activeRow) activeRow.style.zIndex = previousRowZIndex; };
   }, [bulkRowCourierMenuOpen]);
 
-  const savePickup = () => {
-    const saved = { id: `${Date.now()}-${savedPickups.length}`, name: [pickupPerson.name || "Pickup", pickup.city, pickup.state, pickup.pincode].filter(Boolean).join(" · "), address: pickup, contact: pickupPerson };
-    const selectedCourierConfig = couriers.find((item) => item.id === selectedCourier) || couriers[0];
-    void pssApi<{ data: { id: string } }>("/v1/warehouses", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ name: saved.name, provider_account_id: selectedCourierConfig?.accountId || undefined, contact_name: pickupPerson.name, address: pickup.line, city: pickup.city, state: pickup.state, pincode: pickup.pincode, contact: pickupPerson.phone }) }).then(async (result) => { let persisted: SavedPickup | undefined; try { persisted = (await reloadSavedAddressList("pickup")).find((item) => item.id === result.data.id); } catch { setSelectedSavedPickupId(""); setSavedName(saved.name); setNotice("Consignor address saved, but Delhivery verification could not be confirmed yet. Refresh the picker before booking."); setToast({ message: "Address saved; provider verification is still pending", tone: "warning" }); return; } if (!persisted) { setSelectedSavedPickupId(""); setSavedName(saved.name); setNotice("Consignor address saved, but it is not active with Delhivery yet. Booking remains blocked until the provider facility is verified."); setToast({ message: "Address saved; waiting for Delhivery facility activation", tone: "warning" }); return; } setSelectedSavedPickupId(persisted.id); setSavedName(persisted.name); setIsRenamingSaved(false); setNotice("Pickup address saved and verified with Delhivery"); setToast({ message: "Consignor address saved for reuse", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The pickup address could not be saved."); setToast({ message: `Pickup address could not be saved: ${details.message}`, tone: "error" }); });
-  };
-
   // Destination locations are warehouses too. The old separate-consignee
   // /v1/addresses implementation is intentionally disabled so a booking can
   // never save a destination record that the warehouse picker cannot read.
-  const saveConsignee = () => {
-    const saved = { id: `${Date.now()}-${savedPickups.length}`, name: [deliveryPerson.name || "Delivery", delivery.city, delivery.state, delivery.pincode].filter(Boolean).join(" · "), address: delivery, contact: deliveryPerson };
-    const selectedCourierConfig = couriers.find((item) => item.id === selectedCourier) || couriers[0];
-    void pssApi<{ data: { id: string } }>("/v1/warehouses", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ name: saved.name, provider_account_id: selectedCourierConfig?.accountId || undefined, contact_name: deliveryPerson.name, address: delivery.line, city: delivery.city, state: delivery.state, pincode: delivery.pincode, contact: deliveryPerson.phone }) }).then(async (result) => {
-      let persisted: SavedPickup | undefined;
-      try { persisted = (await reloadSavedAddressList()).find((item) => item.id === result.data.id); } catch { setSelectedSavedConsigneeId(""); setSavedConsigneeName(saved.name); setNotice("Delivery warehouse saved, but provider verification could not be confirmed yet."); setToast({ message: "Delivery warehouse saved; provider verification is still pending", tone: "warning" }); return; }
-      if (!persisted) { setSelectedSavedConsigneeId(""); setSavedConsigneeName(saved.name); setNotice("Delivery warehouse saved, but it is not active with Delhivery yet."); setToast({ message: "Delivery warehouse saved; waiting for Delhivery facility activation", tone: "warning" }); return; }
-      setSelectedSavedConsigneeId(persisted.id); setSavedConsigneeName(persisted.name); setIsRenamingConsignee(false); setNotice("Delivery warehouse saved and verified with Delhivery"); setToast({ message: "Delivery warehouse saved for reuse", tone: "success" });
-    }).catch((error) => { const details = getPssErrorDetails(error, "The delivery warehouse could not be saved."); setToast({ message: `Delivery warehouse could not be saved: ${details.message}`, tone: "error" }); });
-  };
-
   const reuseSavedPickup = (id: string) => { const saved = savedPickups.find((item) => item.id === id); if (!saved) return; setSelectedSavedPickupId(id); setSavedName(saved.name); setPickup(saved.address); setPickupPerson(saved.contact); setPickupPinStatus({ state: "idle", message: "" }); if (saved.address.pincode && (!saved.address.city || !saved.address.state)) void lookupPincode("pickup", saved.address.pincode); setBookingNotice(""); setBookingDiagnostic(null); };
-  const renameSavedPickup = () => { if (!selectedSavedPickupId || !savedName.trim()) return; void pssApi(`/v1/warehouses/${selectedSavedPickupId}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ name: savedName.trim() }) }).then(() => { setSavedPickups((current) => current.map((saved) => saved.id === selectedSavedPickupId ? { ...saved, name: savedName.trim() } : saved)); setSavedName(savedName.trim()); setIsRenamingSaved(false); setToast({ message: "Consignor address name updated", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The consignor address could not be renamed."); setToast({ message: `Consignor address could not be renamed: ${details.message}`, tone: "error" }); }); };
   const reuseSavedConsignee = (id: string) => { const saved = savedPickups.find((item) => item.id === id); if (!saved) return; setSelectedSavedConsigneeId(id); setDelivery(saved.address); setDeliveryPerson(saved.contact); setDeliveryPinStatus({ state: "idle", message: "" }); };
-  const renameSavedConsignee = () => { if (!selectedSavedConsigneeId || !savedConsigneeName.trim()) return; void pssApi(`/v1/warehouses/${selectedSavedConsigneeId}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ name: savedConsigneeName.trim() }) }).then(() => { setSavedPickups((current) => current.map((saved) => saved.id === selectedSavedConsigneeId ? { ...saved, name: savedConsigneeName.trim() } : saved)); setSavedConsigneeName(savedConsigneeName.trim()); setIsRenamingConsignee(false); setToast({ message: "Delivery warehouse name updated", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The delivery warehouse could not be renamed."); setToast({ message: `Delivery warehouse could not be renamed: ${details.message}`, tone: "error" }); }); };
-  const deleteSavedPickup = () => setPendingDelete("consignor");
-  const deleteSavedConsignee = () => setPendingDelete("consignee");
   const confirmDelete = () => {
     if (pendingDelete === "consignor" && selectedSavedPickupId) { void pssApi(`/v1/warehouses/${selectedSavedPickupId}`, { method: "DELETE", headers: { "Idempotency-Key": crypto.randomUUID() } }).then(() => { setSavedPickups((current) => current.filter((saved) => saved.id !== selectedSavedPickupId)); setSelectedSavedPickupId(""); setSavedName(""); setIsRenamingSaved(false); setToast({ message: "Saved consignor address deleted", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The saved consignor address could not be deleted."); setToast({ message: `Saved consignor address could not be deleted: ${details.message}`, tone: "error" }); }); }
     if (pendingDelete === "consignee" && selectedSavedConsigneeId) { void pssApi(`/v1/warehouses/${selectedSavedConsigneeId}`, { method: "DELETE", headers: { "Idempotency-Key": crypto.randomUUID() } }).then(() => { setSavedPickups((current) => current.filter((saved) => saved.id !== selectedSavedConsigneeId)); setSelectedSavedConsigneeId(""); setSavedConsigneeName(""); setIsRenamingConsignee(false); setToast({ message: "Saved delivery warehouse deleted", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The saved delivery warehouse could not be deleted."); setToast({ message: `Saved delivery warehouse could not be deleted: ${details.message}`, tone: "error" }); }); }
@@ -860,7 +854,7 @@ export default function ShipmentBooking() {
 
   const downloadFailedRows = () => {
     const failed = bulkRows.filter((row) => row.errors.length);
-    const lines = [bulkHeaders.join(","), ...failed.map((row) => [row.from, row.to, row.originPincode, row.destinationPincode, row.consignor, row.consignee, row.consignorPhone, row.consigneePhone, row.description, row.weight, row.pieces, row.shipmentValue, row.invoiceAvailable ? "yes" : "no", row.paymentMode, row.codAmount, row.ewayBillAvailable || row.ewayBill ? "yes" : "no", row.dcNumber, row.dcDate, row.dcSeller, row.dcBuyer, row.dcValue, row.dcReason, row.errors.join(" | ")].map((value) => `"${value.replaceAll('"', '""')}"`).join(","))];
+    const lines = [[...bulkHeaders, "errors"].join(","), ...failed.map((row) => [row.from, row.to, row.originCity, row.originState, row.originPincode, row.destinationCity, row.destinationState, row.destinationPincode, row.consignor, row.consignee, row.consignorPhone, row.consigneePhone, row.description, row.weight, row.pieces, row.shipmentValue, row.invoiceAvailable ? "yes" : "no", row.paymentMode, row.codAmount, row.ewayBillAvailable || row.ewayBill ? "yes" : "no", row.dcNumber, row.dcDate, row.dcSeller, row.dcBuyer, row.dcValue, row.dcReason, row.boxLengthCm, row.boxWidthCm, row.boxHeightCm, row.errors.join(" | ")].map((value) => `"${value.replaceAll('"', '""')}"`).join(","))];
     downloadText("pss-failed-shipments.csv", lines.join("\n"), "text/csv");
   };
 
@@ -1098,6 +1092,9 @@ export default function ShipmentBooking() {
           method: "POST",
           headers: { "Idempotency-Key": `${batchId}-${row.id}-shipment` },
           body: JSON.stringify({
+            order_id: `${batchId}-${row.id}`,
+            invoice_reference: row.dcNumber || undefined,
+            ...bulkPackageFields(row),
             description: row.description || row.consignor || row.from,
             origin: row.from,
             destination: row.to,
@@ -1105,7 +1102,7 @@ export default function ShipmentBooking() {
             destination_address: { name: row.consignee || row.to, phone: row.consigneePhone, line: row.to, city: row.destinationCity, state: row.destinationState, pincode: row.destinationPincode, country: "India" },
             consignee: row.consignee || row.to,
             total_weight_kg: Number(row.weight) || 1,
-            pieces: Number(row.pieces) || 1,
+
             declared_value: Number(row.shipmentValue) || 0,
             provider: "delhivery",
             warehouse_id: selectedSavedPickupId || undefined,
@@ -1171,7 +1168,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><button type="button" onClick={() => setShowBulkReview(false)} className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" /> Back to upload</button><h1 className="text-2xl font-semibold tracking-tight">Review bulk shipments</h1><p className="mt-1 text-sm text-muted-foreground">Review each shipment; Delhivery B2B PSS pricing is applied at booking.</p></div><button type="button" onClick={downloadBulkDcs} className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-input bg-background px-3 text-xs font-semibold hover:bg-accent"><Download className="h-3.5 w-3.5" /> Download all DCs</button></div>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4"><div className="rounded-xl border border-border bg-card p-3 shadow-xs"><p className="text-xs text-muted-foreground">Total unique</p><p className="mt-1 text-xl font-semibold">{bulkRows.length}</p></div><div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3"><p className="text-xs text-emerald-700 dark:text-emerald-300">Ready</p><p className="mt-1 text-xl font-semibold text-emerald-700 dark:text-emerald-300">{readyRows.length}</p></div><div className="rounded-xl border border-destructive/20 bg-destructive/5 p-3"><p className="text-xs text-destructive">Failed</p><p className="mt-1 text-xl font-semibold text-destructive">{failedCount}</p></div><div className="rounded-xl border border-border bg-card p-3 shadow-xs"><p className="text-xs text-muted-foreground">Needs attention</p><p className="mt-1 text-xl font-semibold">{readyRows.filter((row) => !row.courier || (row.invoiceAvailable && !row.invoice)).length}</p></div></div>
         <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold">Delhivery B2B bulk booking</p><p className="mt-1 text-xs text-muted-foreground">The assigned PSS rate card is applied when each shipment is booked. Courier rates are never shown.</p></div><div className="relative w-full sm:w-72"><button type="button" aria-haspopup="listbox" aria-expanded={bulkCourierMenuOpen} onClick={() => setBulkCourierMenuOpen((open) => !open)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={bulkAssignCourier ? "text-foreground" : "text-muted-foreground"}>{bulkAssignCourier ? `${couriers.find((courier) => courier.id === bulkAssignCourier)?.name} · PSS pricing applied at booking` : "Use Delhivery B2B for all valid"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkCourierMenuOpen ? "rotate-180" : ""}`} /></button>{bulkCourierMenuOpen && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" onClick={() => { setBulkAssignCourier(""); setBulkCourierMenuOpen(false); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!bulkAssignCourier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select Delhivery B2B for all valid</button>{couriers.map((courier) => <button type="button" role="option" aria-selected={bulkAssignCourier === courier.id} key={courier.id} onClick={() => { setBulkAssignCourier(courier.id); setBulkCourierMenuOpen(false); setBulkRows((current) => current.map((row) => row.errors.length ? row : { ...row, courier: courier.id })); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${bulkAssignCourier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">PSS rate card</span></button>)}</div>}</div></div>
-        <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Client-visible PSS wallet debit</p><p className="mt-1 text-xs text-muted-foreground">Amounts are calculated by the PSS Delhivery B2B rate card. Courier costs are never displayed.</p></div>{bulkQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating {readyRows.length} shipment{readyRows.length === 1 ? "" : "s"}…</span> : readyRows.every((row) => bulkQuotes[row.id]) ? <span className="text-xl font-semibold">₹{readyRows.reduce((sum, row) => sum + Number(bulkQuotes[row.id]?.total ?? 0), 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">Some PSS quotes are unavailable</span>}</div>{readyRows.length > 0 && readyRows.every((row) => bulkQuotes[row.id]) && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2">{readyRows.map((row) => <p key={row.id} className="text-xs text-muted-foreground">{row.from} → {row.to} <span className="font-semibold text-foreground">₹{Number(bulkQuotes[row.id]?.total ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}</div>
+         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Client-visible PSS wallet debit</p><p className="mt-1 text-xs text-muted-foreground">Amounts are calculated by the PSS Delhivery B2B rate card. Courier costs are never displayed.</p></div>{bulkQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating {readyRows.length} shipment{readyRows.length === 1 ? "" : "s"}…</span> : readyRows.every((row) => bulkQuotes[row.id]) ? <span className="text-xl font-semibold">₹{readyRows.reduce((sum, row) => sum + Number(bulkQuotes[row.id]?.total ?? 0), 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">Some PSS quotes are unavailable</span>}</div>{readyRows.length > 0 && readyRows.every((row) => bulkQuotes[row.id]) && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2">{readyRows.map((row) => <p key={row.id} className="text-xs text-muted-foreground">{row.from} → {row.to} <span className="font-semibold text-foreground">₹{Number(bulkQuotes[row.id]?.total ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}{Object.values(bulkQuotes).some((quote) => quote?.pricing_matrix_fallback) && <p role="status" className="mt-3 rounded-lg border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-900">This bulk quote uses the Standard B2B matrix because an account-specific rate matrix is not configured. The displayed amount is not a courier-specific rate.</p>}</div>
         {failedCount > 0 && <div className="flex flex-col gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-destructive">{failedCount} booking{failedCount === 1 ? "" : "s"} failed validation</p><p className="mt-1 text-xs text-muted-foreground">These rows cannot be assigned because one or more required fields are invalid. Courier serviceability is checked when enabled.</p></div><button type="button" onClick={downloadFailedRows} className="inline-flex h-8 items-center justify-center gap-2 rounded-lg border border-destructive/20 bg-background px-3 text-xs font-semibold text-destructive hover:bg-destructive/5"><Download className="h-3.5 w-3.5" /> Download failed rows</button></div>}
         <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"><div className="hidden grid-cols-[1.3fr_1.3fr_1fr_180px] gap-4 border-b border-border bg-muted/40 px-4 py-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground md:grid"><span>From</span><span>To</span><span>Payment</span><span>Courier</span></div><div className="divide-y divide-border">{bulkRows.map((row) => <div key={row.id} className={`grid gap-3 px-4 py-4 md:grid-cols-[1.3fr_1.3fr_1fr_180px] md:items-center ${row.errors.length ? "bg-destructive/3" : ""}`}><div><p className="text-sm font-semibold">{row.from || "Missing from address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.originPincode || "—"}</p></div><div><p className="text-sm font-semibold">{row.to || "Missing to address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.destinationPincode || "—"}</p></div><div><span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${row.paymentMode === "COD" ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : "bg-muted text-muted-foreground"}`}>{row.paymentMode}{row.paymentMode === "COD" && ` · ₹${row.codAmount}`}</span>{!row.invoiceAvailable && <p className="mt-2 text-[11px] text-violet-600">DC will be generated automatically</p>}</div><div>{row.errors.length ? <div><span className="inline-flex rounded-full bg-destructive/10 px-2 py-1 text-[11px] font-semibold text-destructive">Failed</span><p className="mt-2 text-[11px] leading-4 text-destructive">{row.errors.join(" · ")}</p></div> : <div className="relative"><button type="button" aria-label={`Courier for ${row.from} to ${row.to}`} aria-expanded={bulkRowCourierMenuOpen === row.id} onClick={() => setBulkRowCourierMenuOpen((open) => open === row.id ? null : row.id)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={row.courier ? "text-foreground" : "text-muted-foreground"}>{row.courier ? couriers.find((courier) => courier.id === row.courier)?.name : "Select courier"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkRowCourierMenuOpen === row.id ? "rotate-180" : ""}`} /></button>{bulkRowCourierMenuOpen === row.id && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full min-w-48 overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: "" } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!row.courier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select courier</button>{couriers.map((courier) => <button type="button" role="option" aria-selected={row.courier === courier.id} key={courier.id} onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: courier.id } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${row.courier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">{courier.rate}</span></button>)}</div>}</div>}{!row.errors.length && row.invoiceAvailable && <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-primary"><Upload className="h-3 w-3" />{row.invoice ? row.invoice.name : "Upload invoice"}<input type="file" accept=".pdf,.jpg,.jpeg,.png" className="hidden" onChange={(event) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, invoice: event.target.files?.[0] || null } : item))} /></label>}</div></div>)}</div></div>
         {editingBulkRow && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setEditingBulkRow(null)}><div className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between"><div><h2 className="text-base font-semibold">Edit shipment row</h2><p className="mt-1 text-xs text-muted-foreground">Correct the row, then validate it again before assigning a courier.</p></div><button type="button" aria-label="Close row editor" onClick={() => setEditingBulkRow(null)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent"><X className="h-4 w-4" /></button></div>{(() => { const row = bulkRows.find((item) => item.id === editingBulkRow); if (!row) return null; const setRow = (key: keyof BulkShipment, value: string) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, [key]: value } : item)); return <div className="mt-4 grid grid-cols-2 gap-3"><input aria-label="Bulk row origin address" className={field} placeholder="From" value={row.from} onChange={(event) => setRow("from", event.target.value)} /><input aria-label="Bulk row destination address" className={field} placeholder="To" value={row.to} onChange={(event) => setRow("to", event.target.value)} /><BulkPincodeField label="Origin PIN" value={row.originPincode} onChange={(value) => setRow("originPincode", value)} /><BulkPincodeField label="Destination PIN" value={row.destinationPincode} onChange={(value) => setRow("destinationPincode", value)} /><input aria-label="Bulk row product description" className={`${field} col-span-2`} placeholder="Description" value={row.description} onChange={(event) => setRow("description", event.target.value)} /><input aria-label="Bulk row weight in kilograms" className={field} placeholder="Weight (kg)" value={row.weight} onChange={(event) => setRow("weight", event.target.value)} /><input aria-label="Bulk row pieces or boxes" className={field} placeholder="Pieces" value={row.pieces} onChange={(event) => setRow("pieces", event.target.value)} /><div className="col-span-2 flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => setEditingBulkRow(null)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Done editing</button></div></div>; })()}</div></div>}
@@ -1200,6 +1197,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
             return <button type="button" key={courier.id} onClick={() => setSelectedCourier(courier.id)} className={`group rounded-xl border bg-card p-4 text-left shadow-xs transition hover:-translate-y-0.5 hover:border-primary/50 hover:shadow-md ${isSelected ? "border-primary ring-4 ring-primary/10" : "border-border"}`}><div className="flex items-start justify-between gap-4"><div className="flex items-center gap-3"><span className={`flex h-10 w-10 items-center justify-center rounded-xl text-xs font-bold ${courier.accent}`}>{courier.name.slice(0, 2).toUpperCase()}</span><span><span className="block text-sm font-semibold text-foreground">{courier.name}</span><span className="mt-0.5 block text-xs text-muted-foreground">{courier.service}</span>{courier.accountName && <span className="mt-1 block text-[11px] text-muted-foreground">Account: {courier.accountName}</span>}{degraded && <span className="mt-1 block text-[11px] font-semibold text-amber-700 dark:text-amber-300">Degraded{courier.lastError ? ` · ${courier.lastError}` : ""}</span>}{checking && <span className="mt-1 block text-[11px] font-semibold text-sky-700 dark:text-sky-300">Provider check in progress</span>}{courierQuoteErrors[courier.id] && <span className="mt-1 block text-[11px] font-semibold text-destructive">{courierQuoteErrors[courier.id]}</span>}</span></div><div className="text-right"><span className="block text-lg font-semibold tracking-tight text-foreground">{courierQuote ? `₹${courierQuote.total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : courierQuoteErrors[courier.id] ? "Rate unavailable" : "Calculating…"}</span>{courier.accountName && <span className="mt-1 block text-[11px] font-semibold text-emerald-600">Confidence {courier.confidence.toFixed(0)}%</span>}</div></div><div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3 text-xs"><span className="text-muted-foreground">Estimated delivery <span className="font-medium text-foreground">{courier.eta || "Awaiting provider estimate"}</span></span><span className="font-semibold text-primary">{isSelected ? "Selected" : "Select courier"} <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></span></div></button>;
           })}
         </div>
+        {Object.values(courierQuotes).some((quote) => quote.pricing_matrix_fallback) && <p role="status" className="rounded-lg border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-900">One or more courier quotes use the Standard B2B matrix because an account-specific rate matrix is not configured. The displayed amount is not a courier-specific rate.</p>}
         <div className="rounded-xl border border-border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Risk responsibility</p><p className="mt-1 text-xs text-muted-foreground">Owner Risk: higher of ₹50 or 0.1%. Carrier Risk: higher of ₹80 or 0.3% of invoice value.</p></div><div className="flex gap-2"><button type="button" onClick={() => setRiskType("owner")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "owner" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Owner Risk · ₹50 min / 0.1%</button><button type="button" onClick={() => setRiskType("carrier")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "carrier" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Carrier Risk · ₹80 min / 0.3%</button></div></div></div>
         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">PSS booking amount</p><p className="mt-1 text-xs text-muted-foreground">This client-facing amount is charged only after Delhivery returns the LR/AWB. Courier cost is never displayed.</p></div>{reviewQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating…</span> : reviewQuote ? <span className="text-xl font-semibold">₹{reviewQuote.total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">{reviewQuoteError || "Unavailable"}</span>}</div>{reviewQuote && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2"><p className="text-xs text-muted-foreground">Chargeable weight <span className="font-semibold text-foreground">{reviewQuote.chargeableWeightKg} kg</span></p><p className="text-xs text-muted-foreground">Lane <span className="font-semibold text-foreground">{reviewQuote.lane}</span></p>{reviewQuote.lines.map((line) => <p key={line.code} className="text-xs text-muted-foreground">{line.label}{line.marker ?? ""} <span className="font-semibold text-foreground">₹{line.amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}</div>
          {selectedCourier && <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><div className="space-y-1"><p className="text-xs text-muted-foreground">Pickup scheduling is handled separately after booking.</p>{false && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">Preparing the Delhivery pickup location before confirmation…</p>}{false && <div role="alert" className="flex flex-wrap items-center gap-2 text-xs font-medium text-destructive"><span>{providerReadinessError} Correct the pickup details or retry before confirming.</span><button type="button" onClick={() => { providerReadinessFingerprint.current = ""; setProviderReadinessError(""); setProviderReadiness("idle"); setProviderReadinessRetry((value) => value + 1); }} className="rounded-md border border-destructive/30 px-2 py-1 font-semibold hover:bg-destructive/10">Retry provider check</button></div>}{bookingPhase !== "idle" && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">{bookingPhase === "validating" ? "Validating booking and PSS pricing…" : bookingPhase === "saving_documents" ? "Saving invoice documents…" : bookingPhase === "submitting" ? "Submitting to Delhivery…" : ""}</p>}{bookingNotice && !singleCompleted && <div role="alert" className="text-xs font-medium text-destructive"><p>{bookingNotice}</p>{bookingDiagnostic && <details className="mt-1 font-normal text-muted-foreground"><summary className="cursor-pointer font-semibold">More information</summary><p className="mt-1 break-words">Please try again.</p></details>}</div>}</div><button type="button" onClick={() => void confirmSingle()} disabled={singleSubmitting || reviewQuoteLoading || !reviewQuote} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {singleSubmitting ? "Submitting booking…" : false ? "Preparing pickup location…" : "Confirm booking"}</button></div>}
