@@ -12,7 +12,7 @@ type ClientRateCard = {
   version: { status: string; effective_at?: string; minimum_weight_kg?: number; gst_percent?: number; contract_lane?: string };
   rate_matrices?: Record<string, RateRow[]>;
   oda_minimums_by_account?: Record<string, number | null>;
-  charge_rules: Array<{ code: string; label: string; calculation_type: string; value: number; basis?: string; minimum_value?: number | null; maximum_value?: number | null; enabled?: number; marker?: string | null }>;
+  charge_rules: Array<{ code: string; label: string; calculation_type: string; value: number; basis?: string; includes_fuel?: boolean; minimum_value?: number | null; maximum_value?: number | null; enabled?: number; marker?: string | null }>;
   zone_definitions?: Array<{ code: string; region: string; coverage: string }>;
   tat?: Record<string, string>;
 };
@@ -21,7 +21,7 @@ type ChargeRule = ClientRateCard["charge_rules"][number];
 
 const money = (value: number | null | undefined) => value == null ? "—" : formatINR(Number(value));
 const basisLabel = (basis?: string) => ({ freight: "freight", freight_plus_docket: "freight + docket charge", invoice_value: "invoice value", chargeable_weight: "chargeable weight", subtotal: "current subtotal" }[basis ?? ""] ?? basis ?? "the applicable base");
-const chargeExplanation = (rule: ChargeRule) => { const basis = basisLabel(rule.basis); if (rule.calculation_type === "percent") return `${Number(rule.value).toLocaleString("en-IN", { maximumFractionDigits: 2 })}% of ${basis}`; if (rule.calculation_type === "per_kg") return `${money(rule.value)} per chargeable kg`; if (rule.calculation_type === "minimum") return `Adjusts the ${basis} to the configured minimum`; if (rule.calculation_type === "maximum") return "Capped at the configured maximum"; return `${money(rule.value)} fixed charge`; };
+const chargeExplanation = (rule: ChargeRule) => { const basis = basisLabel(rule.basis); if (rule.calculation_type === "percent") return `${Number(rule.value).toLocaleString("en-IN", { maximumFractionDigits: 2 })}% of ${basis}`; if (rule.calculation_type === "per_kg") return `${money(rule.value)} per chargeable kg`; if (rule.calculation_type === "minimum" && rule.includes_fuel) return "Tops up freight + docket + fuel to " + money(rule.value) + " before other charges and GST"; if (rule.calculation_type === "minimum") return `Adjusts the ${basis} to the configured minimum`; if (rule.calculation_type === "maximum") return "Capped at the configured maximum"; return `${money(rule.value)} fixed charge`; };
 
 function matrixTitle(scope: string, accountIndex: number) {
   if (scope === "other") return "Standard B2B fallback";
