@@ -361,7 +361,7 @@ export default function ShipmentBooking() {
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("Prepaid");
   const [riskType, setRiskType] = useState<RiskType>("owner");
   const [appointmentDelivery, setAppointmentDelivery] = useState(false);
-  const [csdArmyMall, setCsdArmyMall] = useState(false);
+  const [deliveryService, setDeliveryService] = useState("");
   const [codAmount, setCodAmount] = useState("");
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkRows, setBulkRows] = useState<BulkShipment[]>([]);
@@ -597,6 +597,7 @@ export default function ShipmentBooking() {
          dimensions,
         volumetric_weight_kg: volumetricWeight,
         invoice_value: Number(shipmentDetails.value) || 0,
+        warehouse_id: selectedSavedPickupId || undefined,
         origin_pincode: pickup.pincode,
         destination_pincode: delivery.pincode,
         origin_city: pickup.city,
@@ -605,7 +606,8 @@ export default function ShipmentBooking() {
         destination_state: delivery.state,
         payment_mode: paymentMode.toLowerCase(),
         appointment_delivery: appointmentDelivery,
-        csd_army_mall: csdArmyMall,
+        csd_army_mall: Boolean(deliveryService),
+        delivery_service: deliveryService || undefined,
         cod_amount: paymentMode === "COD" ? Number(codAmount) || 0 : 0,
         risk_type: riskType,
       }),
@@ -621,7 +623,7 @@ export default function ShipmentBooking() {
       if (!cancelled) setReviewQuoteLoading(false);
     });
     return () => { cancelled = true; window.clearTimeout(preparationTimer); };
-  }, [showReview, selectedCourier, accountPolicies, couriers, pickup.pincode, pickup.city, pickup.state, delivery.pincode, delivery.city, delivery.state, shipmentDetails.weight, shipmentDetails.value, boxDimensions, riskType, paymentMode, codAmount, appointmentDelivery, csdArmyMall]);
+  }, [showReview, selectedCourier, accountPolicies, couriers, selectedSavedPickupId, pickup.pincode, pickup.city, pickup.state, delivery.pincode, delivery.city, delivery.state, shipmentDetails.weight, shipmentDetails.value, boxDimensions, riskType, paymentMode, codAmount, appointmentDelivery, deliveryService]);
 
   useEffect(() => {
     if (!showReview || !couriers.length) return;
@@ -639,7 +641,8 @@ export default function ShipmentBooking() {
           actual_weight_kg: Number(shipmentDetails.weight) || 1,
            dimensions,
           volumetric_weight_kg: volumetricWeight,
-          declared_value: Number(shipmentDetails.value) || 0,
+          invoice_value: Number(shipmentDetails.value) || 0,
+          warehouse_id: selectedSavedPickupId || undefined,
           origin_pincode: pickup.pincode,
           destination_pincode: delivery.pincode,
           provider: "delhivery",
@@ -647,7 +650,8 @@ export default function ShipmentBooking() {
           pieces: Number(shipmentDetails.pieces) || 1,
           payment_mode: paymentMode.toLowerCase(),
         appointment_delivery: appointmentDelivery,
-        csd_army_mall: csdArmyMall,
+        csd_army_mall: Boolean(deliveryService),
+        delivery_service: deliveryService || undefined,
           cod_amount: paymentMode === "COD" ? Number(codAmount) || 0 : 0,
           risk_type: riskType,
         }),
@@ -666,7 +670,7 @@ export default function ShipmentBooking() {
        setCourierQuoteErrors(errors);
     });
     return () => { cancelled = true; };
-  }, [showReview, accountPolicies, providerHealth, couriers, selectedCourier, reviewQuote, pickup.pincode, delivery.pincode, shipmentDetails.weight, shipmentDetails.value, shipmentDetails.pieces, boxDimensions, riskType, paymentMode, codAmount, appointmentDelivery, csdArmyMall]);
+  }, [showReview, accountPolicies, providerHealth, couriers, selectedCourier, reviewQuote, selectedSavedPickupId, pickup.pincode, delivery.pincode, shipmentDetails.weight, shipmentDetails.value, shipmentDetails.pieces, boxDimensions, riskType, paymentMode, codAmount, appointmentDelivery, deliveryService]);
 
   useEffect(() => {}, []);
   useEffect(() => {
@@ -985,7 +989,8 @@ export default function ShipmentBooking() {
           provider_account_id: courier.accountId || undefined,
           payment_mode: paymentMode,
           appointment_delivery: appointmentDelivery,
-          csd_army_mall: csdArmyMall,
+          csd_army_mall: Boolean(deliveryService),
+          delivery_service: deliveryService || undefined,
           risk_type: riskType,
           rov_type: riskType === "carrier",
           cod_amount: paymentMode === "COD" ? Number(codAmount) || 0 : 0,
@@ -1144,7 +1149,7 @@ export default function ShipmentBooking() {
       setBulkSubmitting(false);
     }
   };
-  const resetBooking = () => { setAppointmentDelivery(false); setCsdArmyMall(false); setPickup(emptyAddress); setDelivery(emptyAddress); setPickupPerson(emptyContact); setDeliveryPerson(emptyContact); setSelectedSavedPickupId(""); setSelectedSavedConsigneeId(""); setSavedName(""); setSavedConsigneeName(""); setShipmentDetails({ description: "", weight: "", pieces: "", value: "" }); setInvoices([]); setPreparedInvoices([]); setInvoiceNumber(""); setOrderId(""); setBoxDimensions([{ length: "", width: "", height: "", boxCount: "" }]); setEwayBill(null); setDocumentMode("invoice"); setPaymentMode("Prepaid"); setRiskType("owner"); setCodAmount(""); setSelectedCourier(null); setSingleAttemptId(""); setSingleSubmitting(false); setBookingPhase("idle"); setShowReview(false); setSingleCompleted(false); setSingleProviderPending(false); setProviderReadiness("idle"); setProviderReadinessError(""); providerReadinessFingerprint.current = ""; providerReadinessRequest.current += 1; setBookingAmount(null); setReviewQuote(null); setReviewQuoteError(""); setBookingNotice(""); setBookingDiagnostic(null); setNotice(""); setInvoicePromptOpen(false); };
+  const resetBooking = () => { setAppointmentDelivery(false); setDeliveryService(""); setPickup(emptyAddress); setDelivery(emptyAddress); setPickupPerson(emptyContact); setDeliveryPerson(emptyContact); setSelectedSavedPickupId(""); setSelectedSavedConsigneeId(""); setSavedName(""); setSavedConsigneeName(""); setShipmentDetails({ description: "", weight: "", pieces: "", value: "" }); setInvoices([]); setPreparedInvoices([]); setInvoiceNumber(""); setOrderId(""); setBoxDimensions([{ length: "", width: "", height: "", boxCount: "" }]); setEwayBill(null); setDocumentMode("invoice"); setPaymentMode("Prepaid"); setRiskType("owner"); setCodAmount(""); setSelectedCourier(null); setSingleAttemptId(""); setSingleSubmitting(false); setBookingPhase("idle"); setShowReview(false); setSingleCompleted(false); setSingleProviderPending(false); setProviderReadiness("idle"); setProviderReadinessError(""); providerReadinessFingerprint.current = ""; providerReadinessRequest.current += 1; setBookingAmount(null); setReviewQuote(null); setReviewQuoteError(""); setBookingNotice(""); setBookingDiagnostic(null); setNotice(""); setInvoicePromptOpen(false); };
   const addInvoiceFiles = async (files: File[]) => {
     const invalid = files.find((file) => !isAllowedDocument(file));
     if (invalid) { setNotice(`${invalid.name} must be a PDF, JPG, or PNG up to 10 MB`); return; }
@@ -1219,7 +1224,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
           })}
         </div>
         {Object.values(courierQuotes).some((quote) => quote.pricing_matrix_fallback) && <p role="status" className="rounded-lg border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-900">One or more courier quotes use the Standard B2B matrix because an account-specific rate matrix is not configured. The displayed amount is not a courier-specific rate.</p>}
-        <fieldset className="flex flex-wrap gap-3 rounded-xl border border-border p-3 text-xs"><legend>Delivery requirements</legend><label><input type="checkbox" checked={appointmentDelivery} onChange={e => setAppointmentDelivery(e.target.checked)} /> Appointment delivery</label><label><input type="checkbox" checked={csdArmyMall} onChange={e => setCsdArmyMall(e.target.checked)} /> CSD / Army / mall delivery</label></fieldset>
+        <fieldset className="flex flex-wrap gap-3 rounded-xl border border-border p-3 text-xs"><legend>Delivery requirements</legend><label><input type="checkbox" checked={appointmentDelivery} onChange={e => setAppointmentDelivery(e.target.checked)} /> Appointment delivery</label><label>Delivery type <select className="rounded border border-input bg-background p-1" value={deliveryService} onChange={e => setDeliveryService(e.target.value)}><option value="">Normal</option><option value="csd_army">CSD / Army</option><option value="mall">Mall</option></select></label></fieldset>
         <div className="rounded-xl border border-border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Risk responsibility</p><p className="mt-1 text-xs text-muted-foreground">Owner Risk: higher of ₹50 or 0.1%. Carrier Risk: higher of ₹80 or 0.3% of invoice value.</p></div><div className="flex gap-2"><button type="button" onClick={() => setRiskType("owner")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "owner" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Owner Risk · ₹50 min / 0.1%</button><button type="button" onClick={() => setRiskType("carrier")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "carrier" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Carrier Risk · ₹80 min / 0.3%</button></div></div></div>
         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">PSS booking amount</p><p className="mt-1 text-xs text-muted-foreground">This client-facing amount is charged only after Delhivery returns the LR/AWB. Courier cost is never displayed.</p></div>{reviewQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating…</span> : reviewQuote ? <span className="text-xl font-semibold">₹{reviewQuote.total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">{reviewQuoteError || "Unavailable"}</span>}</div>{reviewQuote && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2"><p className="text-xs text-muted-foreground">Chargeable weight <span className="font-semibold text-foreground">{reviewQuote.chargeableWeightKg} kg</span></p><p className="text-xs text-muted-foreground">Lane <span className="font-semibold text-foreground">{reviewQuote.lane}</span></p>{reviewQuote.lines.map((line) => <p key={line.code} className="text-xs text-muted-foreground">{line.label}{line.marker ?? ""} <span className="font-semibold text-foreground">₹{line.amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}</div>
          {selectedCourier && <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><div className="space-y-1"><p className="text-xs text-muted-foreground">Pickup scheduling is handled separately after booking.</p>{false && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">Preparing the Delhivery pickup location before confirmation…</p>}{false && <div role="alert" className="flex flex-wrap items-center gap-2 text-xs font-medium text-destructive"><span>{providerReadinessError} Correct the pickup details or retry before confirming.</span><button type="button" onClick={() => { providerReadinessFingerprint.current = ""; setProviderReadinessError(""); setProviderReadiness("idle"); setProviderReadinessRetry((value) => value + 1); }} className="rounded-md border border-destructive/30 px-2 py-1 font-semibold hover:bg-destructive/10">Retry provider check</button></div>}{bookingPhase !== "idle" && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">{bookingPhase === "validating" ? "Validating booking and PSS pricing…" : bookingPhase === "saving_documents" ? "Saving invoice documents…" : bookingPhase === "submitting" ? "Submitting to Delhivery…" : ""}</p>}{bookingNotice && !singleCompleted && <div role="alert" className="text-xs font-medium text-destructive"><p>{bookingNotice}</p>{bookingDiagnostic && <details className="mt-1 font-normal text-muted-foreground"><summary className="cursor-pointer font-semibold">More information</summary><p className="mt-1 break-words">Please try again.</p></details>}</div>}</div><button type="button" onClick={() => void confirmSingle()} disabled={singleSubmitting || reviewQuoteLoading || !reviewQuote} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {singleSubmitting ? "Submitting booking…" : false ? "Preparing pickup location…" : "Confirm booking"}</button></div>}
