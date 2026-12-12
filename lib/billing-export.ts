@@ -1,7 +1,7 @@
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { zipSync } from "fflate";
-import { formatDate, localDateInput, shiftLocalDays } from "@/lib/date-format";
+import { formatDate, localBillingRange, localDateInput } from "@/lib/date-format";
 import { buildWorkbook, type WorkbookCell } from "@/lib/xlsx";
 import { amountInWords, cycleInvoiceNumber, statementInvoiceNumber } from "@/lib/invoice-contract";
 import { isExcludedFinanceRecord, isFinanceReviewRecord } from "@/lib/finance-contract";
@@ -60,7 +60,7 @@ const billedTotal = (billable: BillingExportRecord[]) => sumMoney(billable.map((
 const downloadBytes = (bytes: ArrayBuffer, filename: string, type: string) => { const url = URL.createObjectURL(new Blob([bytes], { type })); const link = document.createElement("a"); link.href = url; link.download = filename; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); };
 // Billing cycles are inclusive: a 30-day cycle contains today plus the prior
 // 29 local calendar days, matching the Reports date-range semantics.
-const billingPeriod = (days: number, now = new Date()) => ({ start: shiftLocalDays(now, -(days - 1)), end: localDateInput(now) });
+const billingPeriod = localBillingRange;
 
 function makeXlsx(records: BillingExportRecord[], days: number, now: Date) {
   const period = billingPeriod(days, now);
@@ -93,7 +93,7 @@ function makeSummaryPdf(records: BillingExportRecord[], days: number, now: Date)
   const subtotal = Math.max(0, sumMoney([total, weightCredits, -taxTotal]));
   const generatedAt = now;
   const period = billingPeriod(days, generatedAt);
-  const generated = formatDate(generatedAt.toISOString());
+  const generated = formatDate(period.end);
   const cycleNumber = cycleInvoiceNumber(period.start, period.end);
   pdf.setProperties({ title: `PSS Logistics Billing Statement ${cycleNumber}`, subject: "Consolidated shipment billing statement; not a tax invoice", creator: "PSS Logistics" });
   const drawHeader = () => {

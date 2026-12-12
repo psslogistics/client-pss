@@ -15,13 +15,14 @@ test("billing ZIP reconciles valid and excluded rows, AWB references, credits an
     { ...shared, id: "void", lr_number: "VOID-99", status: "void", amount: 999 },
     { ...shared, id: "review", amount: 55, linked_shipment_id: null, shipment_link_status: "unlinked" },
   ];
+  process.env.TZ = "Asia/Kolkata";
   const oldDocument = globalThis.document;
   const oldWindow = globalThis.window;
   let element;
   globalThis.document = { createElement: () => (element = { click() { this.clicked = true; } }) };
   globalThis.window = { setTimeout() {} };
   try {
-    downloadBillingExport(rows, 30, new Date(2026, 11, 10, 12));
+    downloadBillingExport(rows, 30, new Date(2026, 11, 10, 0, 7));
     assert.equal(element.download, "PSS-Billing-2026-11-11-to-2026-12-10.zip");
     assert.ok(element.clicked);
     const zip = unzipSync(new Uint8Array(await (await fetch(element.href)).arrayBuffer()));
@@ -43,6 +44,7 @@ test("billing ZIP reconciles valid and excluded rows, AWB references, credits an
     assert.match(pdfText, /AWB-42/);
     assert.doesNotMatch(pdfText, /VOID-99/);
     assert.match(pdfText, /Excluded records: 2/);
+    assert.match(pdfText, /Statement date: 10-12-2026/);
     assert.match(pdfText, /Rs\. -117\.90/);
     assert.match(pdfText, /Grand total/);
     assert.match(pdfText, /Rs\. 0\.30/);
