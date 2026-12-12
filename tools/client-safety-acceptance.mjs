@@ -54,7 +54,7 @@ assert.doesNotMatch(dashboard, /description: `\$\{String\(row\.entity_type.*row\
 assert.doesNotMatch(dashboard, /company: String\(pickup\.client_id/);
 assert.doesNotMatch(pickup, /driver: String\(row\.assigned_to_user_id/);
 assert.doesNotMatch(pickup, /candidate\.pss_reference \|\| candidate\.id/);
-assert.match(invoicePdf, /const publicReference = clean\(record\.lr_number \?\? record\.tracking_number \?\? record\.reference_number/);
+assert.match(invoicePdf, /const publicReference = clean\(\[record\.lr_number, record\.master_awb, record\.tracking_number, record\.reference_number\]/);
 assert.doesNotMatch(invoicePdf, /invoiceNumberForLr\(undefined, record\.id\)/);
 assert.doesNotMatch(invoicePdf, /\["Dispatch Doc No\."\s*,\s*clean\(record\.shipment_id/);
 assert.match(classificationMigration, /ALTER TABLE shipments ADD COLUMN is_test/);

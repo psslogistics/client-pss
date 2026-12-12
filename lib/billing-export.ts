@@ -3,7 +3,7 @@ import autoTable from "jspdf-autotable";
 import { zipSync } from "fflate";
 import { formatDate, localDateInput, shiftLocalDays } from "@/lib/date-format";
 import { buildWorkbook, type WorkbookCell } from "@/lib/xlsx";
-import { amountInWords, cycleInvoiceNumber, invoiceNumberForLr } from "@/lib/invoice-contract";
+import { amountInWords, cycleInvoiceNumber, statementInvoiceNumber } from "@/lib/invoice-contract";
 import { billingTotals, isExcludedFinanceRecord, isFinanceReviewRecord } from "@/lib/finance-contract";
 import { clientShipmentReference } from "@/lib/client-shipment-reference";
 
@@ -43,7 +43,7 @@ export type BillingExportRecord = {
 
 const money = (value: unknown) => Number(value ?? 0).toFixed(2);
 const text = (value: unknown) => String(value ?? "").trim();
-const shipmentInvoiceNumber = (record: BillingExportRecord) => record.lr_number ? invoiceNumberForLr(record.lr_number) : invoiceNumberForLr(undefined);
+const shipmentInvoiceNumber = statementInvoiceNumber;
 const addressText = (value: Record<string, unknown> | null | undefined) => value ? [value.name, value.line ?? value.address_line1 ?? value.address, value.city, value.state, value.pincode ?? value.pin].map(text).filter(Boolean).join(", ") : "";
 const dimensionsText = (value: BillingExportRecord["dimensions"]) => {
   if (!value) return "";
@@ -86,7 +86,8 @@ function makeSummaryPdf(records: BillingExportRecord[], days: number, now: Date)
   const excluded = records.length - billable.length;
   const total = billable.reduce((sum, record) => sum + Number(record.amount || 0), 0);
   const taxTotal = billable.reduce((sum, record) => sum + taxFor(record), 0);
-  const subtotal = Math.max(0, total - taxTotal);
+  const weightCredits = -billable.flatMap(linesFor).filter((line) => line.code === "weight_reconciliation_credit").reduce((sum, line) => sum + Math.min(0, line.amount), 0);
+  const subtotal = Math.max(0, total + weightCredits - taxTotal);
   const generatedAt = now;
   const period = billingPeriod(days, generatedAt);
   const generated = formatDate(generatedAt.toISOString());
@@ -128,13 +129,18 @@ function makeSummaryPdf(records: BillingExportRecord[], days: number, now: Date)
   });
   const finalY = (pdf as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 264;
   const totalsY = finalY + 18;
-  const needsTotalsPage = totalsY + 92 > pageHeight - 40;
+  const needsTotalsPage = totalsY + 92 + (weightCredits ? 16 : 0) > pageHeight - 40;
   if (needsTotalsPage) { pdf.addPage(); drawHeader(); }
   const y = needsTotalsPage ? 104 : totalsY;
   pdf.setFont("helvetica", "bold"); pdf.setFontSize(9); pdf.setTextColor(15, 57, 88); pdf.text("Amount summary", margin, y);
   pdf.setFont("helvetica", "normal"); pdf.setFontSize(8); pdf.setTextColor(30, 41, 59); pdf.text("Subtotal", pageWidth - margin - 180, y + 18); pdf.text(`Rs. ${money(subtotal)}`, pageWidth - margin, y + 18, { align: "right" }); pdf.text("Taxes / charges", pageWidth - margin - 180, y + 34); pdf.text(`Rs. ${money(taxTotal)}`, pageWidth - margin, y + 34, { align: "right" });
-  pdf.setDrawColor(15, 57, 88); pdf.line(pageWidth - margin - 170, y + 42, pageWidth - margin, y + 42); pdf.setFont("helvetica", "bold"); pdf.text("Grand total", pageWidth - margin - 128, y + 58); pdf.text(`Rs. ${money(total)}`, pageWidth - margin, y + 58, { align: "right" });
-  pdf.setFont("helvetica", "normal"); pdf.setFontSize(8); pdf.text(`Amount chargeable in words: ${amountInWords(total)}`, margin, y + 76); pdf.text("Payment terms: As agreed with the client account.", margin, y + 90);
+  if (weightCredits) {
+    pdf.text("Weight credits", pageWidth - margin - 180, y + 50);
+    pdf.text(`Rs. -${money(weightCredits)}`, pageWidth - margin, y + 50, { align: "right" });
+  }
+  const afterCreditsY = y + (weightCredits ? 16 : 0);
+  pdf.setDrawColor(15, 57, 88); pdf.line(pageWidth - margin - 170, afterCreditsY + 42, pageWidth - margin, afterCreditsY + 42); pdf.setFont("helvetica", "bold"); pdf.text("Grand total", pageWidth - margin - 128, afterCreditsY + 58); pdf.text(`Rs. ${money(total)}`, pageWidth - margin, afterCreditsY + 58, { align: "right" });
+  pdf.setFont("helvetica", "normal"); pdf.setFontSize(8); pdf.text(`Amount chargeable in words: ${amountInWords(total)}`, margin, afterCreditsY + 76); pdf.text("Payment terms: As agreed with the client account.", margin, afterCreditsY + 90);
   return pdf.output("arraybuffer");
 }
 

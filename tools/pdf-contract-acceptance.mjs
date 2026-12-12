@@ -27,4 +27,19 @@ assert.ok(Math.abs(page.getHeight() - 841.89) < 1, "invoice height should be A4"
 const pending = createInvoicePdf({ id: "internal-uuid-that-must-not-leak", invoice_number: "INV-SHIPMENT", amount: 100, status: "pending", created_at: "2026-10-28T10:00:00.000Z", tracking_number: "PSS-ORDER-01" });
 assert.equal(pending.invoiceNumber, "INV-PENDING-REFERENCE", "legacy or UUID-derived invoice numbers must not be rendered");
 
-console.log("PDF artifact contract checks passed (6 checks).");
+const awbOnly = { id: "fixture-awb", invoice_number: "INV-SAVED-42", linked_shipment_id: "fixture-shipment", shipment_link_status: "linked", amount: 0, status: "paid", created_at: "2026-10-28T10:00:00.000Z", lr_number: " ", master_awb: "AWB-42", line_items: [
+  {code:"freight", label:"Freight", amount:100},
+  {code:"gst", label:"GST 18%", amount:18},
+  {code:"weight_reconciliation_credit", label:"Weight reconciliation credit", amount:-118},
+]};
+const statement = createInvoicePdf(awbOnly);
+assert.equal(statement.invoiceNumber, "INV-SAVED-42");
+const recoveredPdf = statement.doc.output();
+assert.match(recoveredPdf, /Statement reference: INV-SAVED-42/);
+assert.match(recoveredPdf, /AWB-42/);
+assert.match(recoveredPdf, /Rs\. 100\.00/);
+assert.match(recoveredPdf, /Weight credit/);
+assert.match(recoveredPdf, /Rs\. -118\.00/);
+assert.equal(createInvoicePdf({ ...awbOnly, invoice_number: undefined }).invoiceNumber, "INV-AWB-42");
+assert.equal(createInvoicePdf({ ...awbOnly, invoice_number: "INV-fixture-shipment" }).invoiceNumber, "INV-AWB-42");
+console.log("PDF artifact and statement-number checks passed.");

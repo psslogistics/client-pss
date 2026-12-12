@@ -6,9 +6,12 @@ const totals = walletTotals([
   { type: "debit", amount: 250, status: "posted" },
   { type: "debit", amount: 75, status: "pending" },
   { type: "refund", amount: 50, status: "reversed" },
+  { type: "credit", amount: 500, status: "pending" },
+  { type: "charge", amount: 25, status: "failed" },
+  { type: "credit", amount: 30, status: "approved", reference: "REVERSAL-fixture" },
 ]);
-assert.deepEqual(totals, { credits: 1050, debits: 325, pending: 75, reversed: 50 });
-assert.equal(totals.credits - totals.debits, 725);
+assert.deepEqual(totals, { credits: 1030, debits: 250, pending: 575, reversed: 80 });
+assert.equal(totals.credits - totals.debits, 780);
 const billing = billingTotals([
   { amount: 1000, status: "paid" },
   { amount: 250, status: "pending" },

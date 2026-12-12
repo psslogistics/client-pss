@@ -1,7 +1,7 @@
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { formatDate } from "@/lib/date-format";
-import { amountInWords, invoiceFileName, invoiceNumberForLr } from "@/lib/invoice-contract";
+import { amountInWords, invoiceFileName, statementInvoiceNumber } from "@/lib/invoice-contract";
 
 export type InvoicePdfRecord = {
   id: string;
@@ -42,6 +42,7 @@ export type InvoicePdfRecord = {
   consignor?: string;
   consignee?: string;
   lr_number?: string;
+  master_awb?: string;
   tracking_number?: string;
   pieces?: number;
   weight_kg?: number;
@@ -124,12 +125,13 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   const aggregateTax = invoiceLines.find(line => line.code.toLowerCase() === "gst");
   const pricingTax = splitTax.length ? splitTax.reduce((sum, line) => sum + line.amount, 0) : aggregateTax?.amount;
   const tax = Number(record.tax ?? (pricingTax ?? (taxRate ? total * taxRate / (100 + taxRate) : 0)));
-  const base = Math.max(0, total - tax - Number(record.round_off ?? 0));
+  const weightCredit = -invoiceLines.filter(line => line.code === "weight_reconciliation_credit").reduce((sum, line) => sum + Math.min(0, line.amount), 0);
+  const base = Math.max(0, total + weightCredit - tax - Number(record.round_off ?? 0));
   const roundOff = Number(record.round_off ?? 0);
   const quantity = Number(record.quantity ?? 1);
   const rate = Number(record.rate ?? base / Math.max(quantity, 1));
-  const invoiceNumber = invoiceNumberForLr(record.lr_number);
-  const publicReference = clean(record.lr_number ?? record.tracking_number ?? record.reference_number, "Pending reference");
+  const invoiceNumber = statementInvoiceNumber(record);
+  const publicReference = clean([record.lr_number, record.master_awb, record.tracking_number, record.reference_number].find((value) => String(value ?? "").trim()), "Pending reference");
   const invoiceDate = date(record.created_at);
 
   doc.setTextColor(...INK); doc.setFont("helvetica", "bold"); doc.setFontSize(18); doc.text("Shipment Billing Statement", LEFT, 38);
@@ -151,7 +153,7 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   const tableY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? metaY + 50) + 14;
   autoTable(doc, { startY: tableY, head: [["#", "Description of services", "HSN/SAC", "Qty", "Rate", "Amount"]], body: [["1", itemDescription, clean(record.hsn_sac, "996812"), String(quantity), `Rs. ${money(rate)}`, `Rs. ${money(base)}`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, rowPageBreak: "auto", styles: { font: "helvetica", fontSize: 8, cellPadding: 7, overflow: "linebreak", minCellHeight: 42, valign: "top", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [24, 24, 24], textColor: 255, fontStyle: "bold", halign: "center" }, columnStyles: { 0: { cellWidth: 24, halign: "center" }, 1: { cellWidth: 247.28 }, 2: { cellWidth: 58, halign: "center" }, 3: { cellWidth: 46, halign: "right" }, 4: { cellWidth: 68, halign: "right" }, 5: { cellWidth: 80, halign: "right" } } });
   const subtotalY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? tableY + 90) + 10;
-  const totals = [["Subtotal", `Rs. ${money(base)}`], ...(splitTax.length && Math.round(splitTax.reduce((sum, line) => sum + line.amount, 0) * 100) === Math.round(tax * 100) ? splitTax.map(line => [line.code.toUpperCase(), `Rs. ${money(line.amount)}`]) : tax ? [[taxRate ? `GST @ ${taxRate}%` : "GST", `Rs. ${money(tax)}`]] : []), ...(roundOff ? [["Round off", `Rs. ${money(roundOff)}`]] : []), ["Total", `Rs. ${money(total)}`]];
+  const totals = [["Subtotal", `Rs. ${money(base)}`], ...(splitTax.length && Math.round(splitTax.reduce((sum, line) => sum + line.amount, 0) * 100) === Math.round(tax * 100) ? splitTax.map(line => [line.code.toUpperCase(), `Rs. ${money(line.amount)}`]) : tax ? [[taxRate ? `GST @ ${taxRate}%` : "GST", `Rs. ${money(tax)}`]] : []), ...(roundOff ? [["Round off", `Rs. ${money(roundOff)}`]] : []), ...(weightCredit ? [["Weight credit", `Rs. -${money(weightCredit)}`]] : []), ["Total", `Rs. ${money(total)}`]];
   autoTable(doc, { startY: subtotalY, body: totals, margin: { left: 330, right: LEFT }, tableWidth: 194, styles: { font: "helvetica", fontSize: 8, cellPadding: 5, lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, columnStyles: { 0: { cellWidth: 100, fontStyle: "bold" }, 1: { cellWidth: 94, halign: "right" } }, didParseCell: (hook) => { if (hook.row.index === totals.length - 1) hook.cell.styles.fontStyle = "bold"; } });
   const totalsBottom = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? subtotalY + 80);
   let lowerY = totalsBottom + 12;

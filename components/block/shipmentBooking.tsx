@@ -128,6 +128,14 @@ function bulkPackageFields(row: BulkShipment) {
   return { pieces, dimensions, volumetric_weight_kg: length * width * height * pieces / 5000 };
 }
 
+function bulkCommercialFields(row: BulkShipment, warehouseId: string) {
+  return {
+    warehouse_id: warehouseId || undefined,
+    payment_mode: row.paymentMode,
+    cod_amount: row.paymentMode === "COD" ? Number(row.codAmount) : undefined,
+  };
+}
+
 const csvRows = (text: string) => text.trim().split(/\r?\n/).map((line) => line.split(/,(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)/).map((cell) => cell.trim().replace(/^\"|\"$/g, "")));
 const makeBulkRows = (rows: string[][]): BulkShipment[] => {
   const headers = rows.shift()?.map((header) => header.trim().toLowerCase()) || [];
@@ -162,7 +170,7 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
       ...(!/^\d{6}$/.test(destinationPincode) ? ["Destination PIN code must be 6 digits"] : []),
       ...(!["yes", "no"].includes(invoiceValue) ? ["invoice_available must be yes or no"] : []),
       ...(!["cod", "prepaid"].includes(paymentValue) ? ["payment_mode must be COD or Prepaid"] : []),
-      ...(paymentValue === "cod" && (!get("cod_amount") || Number(get("cod_amount")) <= 0) ? ["COD amount must be greater than 0"] : []),
+      ...(paymentValue === "cod" && (!Number.isFinite(Number(get("cod_amount"))) || Number(get("cod_amount")) <= 0) ? ["COD amount must be greater than 0"] : []),
       ...(Number(get("shipment_value")) >= EWAY_THRESHOLD ? ["This value requires an E-Way Bill number and file; bulk upload cannot attach those documents. Book this shipment individually."] : []),
     ];
     const key = `${from.toLowerCase()}|${to.toLowerCase()}|${get("description").toLowerCase()}|${get("dc_number").toLowerCase()}`;
@@ -701,8 +709,8 @@ export default function ShipmentBooking() {
               provider_account_id: courier?.accountId || undefined,
               account_code: courier?.accountCode || "other",
               actual_weight_kg: Number(row.weight) || 1,
-            dimensions: bulkPackageFields(row).dimensions,
-              volumetric_weight_kg: bulkPackageFields(row).volumetric_weight_kg,
+              ...bulkPackageFields(row),
+              ...bulkCommercialFields(row, selectedSavedPickupId),
               invoice_value: Number(row.shipmentValue) || 0,
               origin_pincode: row.originPincode,
               destination_pincode: row.destinationPincode,
@@ -723,7 +731,7 @@ export default function ShipmentBooking() {
       if (!cancelled) setBulkQuoteLoading(false);
     });
     return () => { cancelled = true; window.clearTimeout(loadingTimer); };
-  }, [showBulkReview, bulkRows, accountPolicies, couriers]);
+  }, [showBulkReview, bulkRows, accountPolicies, couriers, selectedSavedPickupId]);
 
   useEffect(() => {
     const menu = document.querySelector('[role="listbox"]');
@@ -1131,10 +1139,9 @@ export default function ShipmentBooking() {
 
             declared_value: Number(row.shipmentValue) || 0,
             provider: "delhivery",
-            warehouse_id: selectedSavedPickupId || undefined,
+            ...bulkCommercialFields(row, selectedSavedPickupId),
             provider_account_id: selectedCourier?.accountId || undefined,
             pricing_quote_id: bulkQuotes[row.id]?.quote_id,
-            payment_mode: row.paymentMode,
             invoice_documents: invoiceDocuments,
           }),
         });
