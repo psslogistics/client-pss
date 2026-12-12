@@ -1,4 +1,5 @@
 "use client";
+import { bulkBookingConfirmation, mergeBulkBookingRetries, runBulkBookingRows, summarizeBulkBookings, type BulkBookingOutcome, type BulkBookingRequest } from "@/lib/bulk-booking-outcomes";
 import { columnName } from "@/lib/xlsx";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -382,7 +383,8 @@ export default function ShipmentBooking() {
   const [bulkFile, setBulkFile] = useState<File | null>(null);
   const [bulkNotice, setBulkNotice] = useState("");
   const [bulkBatchId, setBulkBatchId] = useState("");
-  const [bulkResult, setBulkResult] = useState({ created: 0, failed: 0 });
+  const [bulkOutcomes, setBulkOutcomes] = useState<BulkBookingOutcome[]>([]);
+  const bulkRun = useRef(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [bulkQuotes, setBulkQuotes] = useState<Record<string, PssQuote | null>>({});
   const [bulkQuoteLoading, setBulkQuoteLoading] = useState(false);
@@ -1109,50 +1111,80 @@ export default function ShipmentBooking() {
       setSingleSubmitting(false);
     }
   };
+  const postBulkBooking = async (sourceRow: number, attempt: BulkBookingRequest): Promise<BulkBookingOutcome> => {
+    try {
+      const result = await pssApi<{ data: Parameters<typeof bulkBookingConfirmation>[0] & { id?: string } }>("/v1/shipments", {
+        method: "POST", headers: { "Idempotency-Key": attempt.key }, body: attempt.body,
+      });
+      if (!result.data?.id) return { sourceRow, status: "failed", message: "The booking response was incomplete.", retry: attempt };
+      return { sourceRow, status: bulkBookingConfirmation(result.data) };
+    } catch (error) {
+      const details = getPssErrorDetails(error, "The booking could not be saved.");
+      const reusable = ["network", "server", "auth"].includes(details.category) || details.providerCode === "BOOKING_IN_PROGRESS";
+      return { sourceRow, status: "failed", message: details.message, requestId: details.requestId, retry: reusable ? attempt : undefined };
+    }
+  };
+  const retryBulkRows = async () => {
+    if (bulkRun.current) return;
+    const rows = bulkOutcomes.flatMap(row => row.status === "failed" && row.retry ? [{ sourceRow: row.sourceRow, attempt: row.retry }] : []);
+    if (!rows.length) return;
+    bulkRun.current = true;
+    setBulkSubmitting(true);
+    try {
+      const updates = await runBulkBookingRows(rows, ({ sourceRow, attempt }) => postBulkBooking(sourceRow, attempt));
+      setBulkOutcomes(current => mergeBulkBookingRetries(current, updates));
+    } finally {
+      bulkRun.current = false;
+      setBulkSubmitting(false);
+    }
+  };
   const confirmBulkProduction = async () => {
     const validRows = bulkRows.filter((row) => !row.errors.length);
     if (kycStatus?.approved !== true) { setBookingNotice(kycStatus ? "Complete client verification before booking shipments." : "Client verification is still loading. Please wait before booking."); return; }
-    if (bulkSubmitting || !validRows.length || validRows.some((row) => row.invoiceAvailable && !row.invoice)) return;
+    if (bulkRun.current || bulkQuoteLoading || !validRows.length || validRows.some((row) => !bulkQuotes[row.id]?.quote_id || (row.invoiceAvailable && !row.invoice))) return;
+    bulkRun.current = true;
     setBulkSubmitting(true);
     const batchId = bulkBatchId || crypto.randomUUID();
     setBulkBatchId(batchId);
     setBookingNotice("Saving bulk bookings securely…");
     try {
-      const results = await Promise.allSettled(validRows.map(async (row) => {
-        const selectedCourier = couriers.find((courier) => courier.id === row.courier) || couriers[0];
-        let invoiceDocuments: Array<{ name: string; content_type: string; body_base64: string; invoice_number: string }> = [];
-        if (row.invoice) { const contentType = documentContentType(row.invoice); if (!contentType) throw new Error(`Unsupported invoice format: ${row.invoice.name}`); invoiceDocuments = [{ name: row.invoice.name, content_type: contentType, body_base64: await fileAsBase64(row.invoice), invoice_number: row.invoice.name }]; }
-        const shipment = await pssApi<{ data: { id: string } }>("/v1/shipments", {
-          method: "POST",
-          headers: { "Idempotency-Key": `${batchId}-${row.id}-shipment` },
-          body: JSON.stringify({
-            order_id: `${batchId}-${row.id}`,
-            invoice_reference: row.dcNumber || undefined,
-            ...bulkPackageFields(row),
-            description: row.description || row.consignor || row.from,
-            origin: row.from,
-            destination: row.to,
-            origin_address: { name: row.consignor || row.from, phone: row.consignorPhone, line: row.from, city: row.originCity, state: row.originState, pincode: row.originPincode, country: "India" },
-            destination_address: { name: row.consignee || row.to, phone: row.consigneePhone, line: row.to, city: row.destinationCity, state: row.destinationState, pincode: row.destinationPincode, country: "India" },
-            consignee: row.consignee || row.to,
-            total_weight_kg: Number(row.weight) || 1,
+      const results = await runBulkBookingRows(validRows, async (row): Promise<BulkBookingOutcome> => {
+        try {
+          const selectedCourier = couriers.find((courier) => courier.id === row.courier) || couriers[0];
+          let invoiceDocuments: Array<{ name: string; content_type: string; body_base64: string; invoice_number: string }> = [];
+          if (row.invoice) { const contentType = documentContentType(row.invoice); if (!contentType) throw new Error(`Unsupported invoice format: ${row.invoice.name}`); invoiceDocuments = [{ name: row.invoice.name, content_type: contentType, body_base64: await fileAsBase64(row.invoice), invoice_number: row.invoice.name }]; }
+          const attempt = {
+            key: `${batchId}-${row.id}-shipment`,
+            body: JSON.stringify({
+              order_id: `${batchId}-${row.id}`,
+              invoice_reference: row.dcNumber || undefined,
+              ...bulkPackageFields(row),
+              description: row.description || row.consignor || row.from,
+              origin: row.from,
+              destination: row.to,
+              origin_address: { name: row.consignor || row.from, phone: row.consignorPhone, line: row.from, city: row.originCity, state: row.originState, pincode: row.originPincode, country: "India" },
+              destination_address: { name: row.consignee || row.to, phone: row.consigneePhone, line: row.to, city: row.destinationCity, state: row.destinationState, pincode: row.destinationPincode, country: "India" },
+              consignee: row.consignee || row.to,
+              total_weight_kg: Number(row.weight) || 1,
 
-            declared_value: Number(row.shipmentValue) || 0,
-            provider: "delhivery",
-            ...bulkCommercialFields(row, selectedSavedPickupId),
-            provider_account_id: selectedCourier?.accountId || undefined,
-            pricing_quote_id: bulkQuotes[row.id]?.quote_id,
-            invoice_documents: invoiceDocuments,
-          }),
-        });
-        return shipment;
-      }));
-      const created = results.filter((result) => result.status === "fulfilled").length;
-      const failed = results.length - created;
-      setBulkResult({ created, failed });
+              declared_value: Number(row.shipmentValue) || 0,
+              provider: "delhivery",
+              ...bulkCommercialFields(row, selectedSavedPickupId),
+              provider_account_id: selectedCourier?.accountId || undefined,
+              pricing_quote_id: bulkQuotes[row.id]?.quote_id,
+              invoice_documents: invoiceDocuments,
+            }),
+          };
+          return await postBulkBooking(row.sourceRow, attempt);
+        } catch {
+          return { sourceRow: row.sourceRow, status: "failed", message: "The invoice could not be read. Choose a valid PDF, JPG, or PNG." };
+        }
+      });
+      setBulkOutcomes(results);
       setBulkCompleted(true);
-      setBookingNotice(failed ? `${created} booking${created === 1 ? " was" : "s were"} created; ${failed} row${failed === 1 ? " needs" : "s need"} retrying.` : `${created} bookings were created with attached invoices uploaded.`);
+      setBookingNotice("");
     } finally {
+      bulkRun.current = false;
       setBulkSubmitting(false);
     }
   };
@@ -1191,7 +1223,19 @@ export default function ShipmentBooking() {
     return <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center space-y-5 py-20 text-center"><span className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-600"><Check className="h-7 w-7" /></span><div><h1 className="text-2xl font-semibold tracking-tight">{singleProviderPending ? "Booking accepted" : "Booking confirmed"}</h1><p className="mt-2 text-sm text-muted-foreground">{singleProviderPending ? "Delhivery accepted the shipment. The LR/AWB is being published and will appear here as soon as the provider makes it available." : "The shipment was booked with Delhivery and the LR/AWB is available."}</p></div><div className="w-full rounded-xl border border-border bg-card p-4 text-left shadow-xs"><div className="flex items-center justify-between text-sm"><span className="text-muted-foreground">Service</span><span className="font-semibold">Delhivery B2B</span></div><div className="mt-2 flex items-center justify-between text-sm"><span className="text-muted-foreground">Pickup scheduling</span><span className="font-semibold">Handled separately</span></div><div className="mt-2 flex items-center justify-between text-sm"><span className="text-muted-foreground">PSS billed amount</span><span className="font-semibold">{bookingAmount !== null ? `₹${bookingAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "Shown on invoice"}</span></div></div><p role="status" className="text-xs text-primary">{bookingNotice}</p><button type="button" onClick={resetBooking} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground hover:bg-primary/90"><Package className="h-4 w-4" /> Book another shipment</button></div>;
   }
 
-if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center space-y-5 py-20 text-center"><span className={`flex h-14 w-14 items-center justify-center rounded-full ${bulkResult.failed ? "bg-amber-500/10 text-amber-600" : "bg-emerald-500/10 text-emerald-600"}`}>{bulkResult.failed ? <TriangleAlert className="h-7 w-7" /> : <Check className="h-7 w-7" />}</span><div><h1 className="text-2xl font-semibold tracking-tight">{bulkResult.failed ? "Bulk booking needs attention" : "Bulk bookings confirmed"}</h1><p className="mt-2 text-sm text-muted-foreground">{bulkResult.created} booking{bulkResult.created === 1 ? "" : "s"} saved successfully; {bulkResult.failed} failed row{bulkResult.failed === 1 ? "" : "s"} can be retried safely.</p></div><p role="status" className="text-xs text-primary">{bookingNotice}</p><button type="button" onClick={() => { setBulkCompleted(false); setBulkSubmitting(false); setShowBulkReview(false); setBulkRows([]); setBulkFile(null); setBulkBatchId(""); setBulkResult({ created: 0, failed: 0 }); setBulkNotice(""); setBookingNotice(""); }} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-4 w-4" /> Upload another file</button></div>;
+  if (bulkCompleted) {
+    const result = summarizeBulkBookings(bulkOutcomes);
+    const skipped = bulkRows.length - bulkOutcomes.length;
+    return <div className="mx-auto flex w-full max-w-xl flex-col items-center space-y-5 py-12 text-center">
+      <h1 className="text-2xl font-semibold tracking-tight">{result.failed ? "Bulk booking needs attention" : result.pending ? "Bulk bookings submitted" : "Bulk bookings confirmed"}</h1>
+      <p role="status" className="text-sm text-muted-foreground">{result.confirmed} confirmed · {result.pending} awaiting LR/AWB · {result.failed} need attention{skipped ? ` · ${skipped} invalid rows not submitted` : ""}</p>
+      {result.pending > 0 && <p className="text-xs text-muted-foreground">Check All Shipments for pending LR/AWB numbers. Don’t upload these rows again.</p>}
+      {result.failed > 0 && <ul className="w-full space-y-2 text-left text-sm">{bulkOutcomes.map(row => row.status === "failed" && <li key={row.sourceRow} className="rounded-lg border border-border p-3"><strong>Row {row.sourceRow}:</strong> {row.message}{row.requestId && <span className="block text-xs text-muted-foreground">Request ID: {row.requestId}</span>}</li>)}</ul>}
+      {result.retryable > 0 && <button type="button" disabled={bulkSubmitting} onClick={() => void retryBulkRows()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60">{bulkSubmitting ? "Retrying…" : `Retry ${result.retryable} unresolved rows`}</button>}
+      {result.failed > result.retryable && <p className="text-xs text-muted-foreground">Check All Shipments before uploading a correction. Exclude confirmed and pending rows from any new file.</p>}
+      <button type="button" disabled={bulkSubmitting} onClick={() => { setBulkCompleted(false); setShowBulkReview(false); setBulkRows([]); setBulkFile(null); setBulkBatchId(""); setBulkOutcomes([]); setBulkNotice(""); setBookingNotice(""); }} className="rounded-lg border border-border px-4 py-2 text-sm font-semibold disabled:opacity-60">Upload another file</button>
+    </div>;
+  }
 
   if (showBulkReview) {
     const failedCount = bulkRows.filter((row) => row.errors.length).length;
@@ -1205,7 +1249,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
         {failedCount > 0 && <div className="flex flex-col gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-destructive">{failedCount} booking{failedCount === 1 ? "" : "s"} failed validation</p><p className="mt-1 text-xs text-muted-foreground">These rows cannot be assigned because one or more required fields are invalid. Courier serviceability is checked when enabled.</p></div><button type="button" onClick={downloadFailedRows} className="inline-flex h-8 items-center justify-center gap-2 rounded-lg border border-destructive/20 bg-background px-3 text-xs font-semibold text-destructive hover:bg-destructive/5"><Download className="h-3.5 w-3.5" /> Download failed rows</button></div>}
         <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"><div className="hidden grid-cols-[1.3fr_1.3fr_1fr_180px] gap-4 border-b border-border bg-muted/40 px-4 py-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground md:grid"><span>From</span><span>To</span><span>Payment</span><span>Courier</span></div><div className="divide-y divide-border">{bulkRows.map((row) => <div key={row.id} className={`grid gap-3 px-4 py-4 md:grid-cols-[1.3fr_1.3fr_1fr_180px] md:items-center ${row.errors.length ? "bg-destructive/3" : ""}`}><div><p className="text-sm font-semibold">{row.from || "Missing from address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.originPincode || "—"}</p></div><div><p className="text-sm font-semibold">{row.to || "Missing to address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.destinationPincode || "—"}</p></div><div><span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${row.paymentMode === "COD" ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : "bg-muted text-muted-foreground"}`}>{row.paymentMode}{row.paymentMode === "COD" && ` · ₹${row.codAmount}`}</span>{!row.invoiceAvailable && <p className="mt-2 text-[11px] text-violet-600">DC will be generated automatically</p>}</div><div>{row.errors.length ? <div><span className="inline-flex rounded-full bg-destructive/10 px-2 py-1 text-[11px] font-semibold text-destructive">Failed</span><p className="mt-2 text-[11px] leading-4 text-destructive">{row.errors.join(" · ")}</p></div> : <div className="relative"><button type="button" aria-label={`Courier for ${row.from} to ${row.to}`} aria-expanded={bulkRowCourierMenuOpen === row.id} onClick={() => setBulkRowCourierMenuOpen((open) => open === row.id ? null : row.id)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={row.courier ? "text-foreground" : "text-muted-foreground"}>{row.courier ? couriers.find((courier) => courier.id === row.courier)?.name : "Select courier"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkRowCourierMenuOpen === row.id ? "rotate-180" : ""}`} /></button>{bulkRowCourierMenuOpen === row.id && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full min-w-48 overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: "" } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!row.courier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select courier</button>{couriers.map((courier) => <button type="button" role="option" aria-selected={row.courier === courier.id} key={courier.id} onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: courier.id } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${row.courier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">{courier.rate}</span></button>)}</div>}</div>}{!row.errors.length && row.invoiceAvailable && <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-primary"><Upload className="h-3 w-3" />{row.invoice ? row.invoice.name : "Upload invoice"}<input type="file" accept=".pdf,.jpg,.jpeg,.png" className="hidden" onChange={(event) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, invoice: event.target.files?.[0] || null } : item))} /></label>}</div></div>)}</div></div>
         {editingBulkRow && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setEditingBulkRow(null)}><div className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between"><div><h2 className="text-base font-semibold">Edit shipment row</h2><p className="mt-1 text-xs text-muted-foreground">Correct the row, then validate it again before assigning a courier.</p></div><button type="button" aria-label="Close row editor" onClick={() => setEditingBulkRow(null)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent"><X className="h-4 w-4" /></button></div>{(() => { const row = bulkRows.find((item) => item.id === editingBulkRow); if (!row) return null; const setRow = (key: keyof BulkShipment, value: string) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, [key]: value } : item)); return <div className="mt-4 grid grid-cols-2 gap-3"><input aria-label="Bulk row origin address" className={field} placeholder="From" value={row.from} onChange={(event) => setRow("from", event.target.value)} /><input aria-label="Bulk row destination address" className={field} placeholder="To" value={row.to} onChange={(event) => setRow("to", event.target.value)} /><BulkPincodeField label="Origin PIN" value={row.originPincode} onChange={(value) => setRow("originPincode", value)} /><BulkPincodeField label="Destination PIN" value={row.destinationPincode} onChange={(value) => setRow("destinationPincode", value)} /><input aria-label="Bulk row product description" className={`${field} col-span-2`} placeholder="Description" value={row.description} onChange={(event) => setRow("description", event.target.value)} /><input aria-label="Bulk row weight in kilograms" className={field} placeholder="Weight (kg)" value={row.weight} onChange={(event) => setRow("weight", event.target.value)} /><input aria-label="Bulk row pieces or boxes" className={field} placeholder="Pieces" value={row.pieces} onChange={(event) => setRow("pieces", event.target.value)} /><div className="col-span-2 flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => setEditingBulkRow(null)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Done editing</button></div></div>; })()}</div></div>}
-        <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">{readyRows.length} valid shipment{readyRows.length === 1 ? "" : "s"} ready. Assign a courier, attach required invoices, and confirm the PSS debit before booking.</p><button type="button" onClick={() => void confirmBulkProduction()} disabled={bulkSubmitting || bulkQuoteLoading || readyRows.length === 0 || readyRows.some((row) => !row.courier || (row.invoiceAvailable && !row.invoice) || !bulkQuotes[row.id])} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bulkSubmitting ? "Saving bulk bookings…" : "Confirm bulk bookings"}</button></div>
+        <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">{readyRows.length} valid shipment{readyRows.length === 1 ? "" : "s"} ready. Assign a courier, attach required invoices, and confirm the PSS debit before booking.</p><button type="button" onClick={() => void confirmBulkProduction()} disabled={bulkSubmitting || bulkQuoteLoading || readyRows.length === 0 || readyRows.some((row) => !row.courier || (row.invoiceAvailable && !row.invoice) || !bulkQuotes[row.id]?.quote_id)} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bulkSubmitting ? "Saving bulk bookings…" : "Confirm bulk bookings"}</button></div>
       </div>
     );
   }
