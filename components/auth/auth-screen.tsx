@@ -20,7 +20,7 @@ export default function AuthScreen({ mode }: { mode: "signin" | "signup" }) {
         ? await supabase.auth.signUp({ email: email.trim(), password, options: { emailRedirectTo: `${window.location.origin}/auth/callback?next=/dashboard`, data: { account_type: "client", full_name: contact.trim(), company_name: company.trim(), phone: mobile.trim() } } })
         : await supabase.auth.signInWithPassword({ email: email.trim(), password });
       if (result.error) return setError(result.error.message);
-      if (signUp) setNotice("Account created. Verify your email before signing in.");
+      if (signUp && !result.data.session) setNotice("Account created. Verify your email before signing in.");
       else { router.replace("/dashboard"); router.refresh(); }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to contact the authentication service. Please try again.");
