@@ -1,4 +1,6 @@
 "use client";
+import { bulkBookingConfirmation, mergeBulkBookingRetries, runBulkBookingRows, summarizeBulkBookings, type BulkBookingOutcome, type BulkBookingRequest } from "@/lib/bulk-booking-outcomes";
+import { indexBulkBookingRows } from "@/lib/bulk-booking-rows";
 import { parseBulkBookingCsv } from "@/lib/bulk-booking-csv";
 import { columnName } from "@/lib/xlsx";
 
@@ -129,12 +131,17 @@ function bulkPackageFields(row: BulkShipment) {
   return { pieces, dimensions, volumetric_weight_kg: length * width * height * pieces / 5000 };
 }
 
+function bulkCommercialFields(row: BulkShipment, warehouseId: string) {
+  return {
+    warehouse_id: warehouseId || undefined,
+    payment_mode: row.paymentMode,
+    cod_amount: row.paymentMode === "COD" ? Number(row.codAmount) : undefined,
+  };
+}
+
 const makeBulkRows = (rows: string[][]): BulkShipment[] => {
-  const headers = rows.shift()?.map((header) => header.trim().toLowerCase()) || [];
-  const index = (name: string) => headers.indexOf(name);
-  const unique = new Map<string, BulkShipment>();
-  rows.filter((row) => row.some(Boolean)).forEach((row, rowIndex) => {
-    const get = (name: string) => row[index(name)]?.trim() || "";
+  return indexBulkBookingRows(rows, bulkHeaders).map(({ headers, cells, sourceRow, duplicateOf }) => {
+    const get = (name: string) => cells[headers.indexOf(name)]?.trim() || "";
     const from = get("from");
     const to = get("to");
     const destinationPincode = get("destination_pincode");
@@ -143,6 +150,7 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
     const invoiceValue = get("invoice_available").toLowerCase();
     const paymentValue = get("payment_mode").toLowerCase();
     const errors = [
+      ...(duplicateOf ? [`Same shipment details as row ${duplicateOf}. This row was not selected for booking.`] : []),
       ...(sizes.some(Boolean) && !sizes.every(size => Number.isFinite(Number(size)) && Number(size) > 0) ? ["Enter all three box dimensions in cm or leave them all blank"] : []),
       ...(!from ? ["From address is missing"] : []),
       ...(!to ? ["To address is missing"] : []),
@@ -162,14 +170,11 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
       ...(!/^\d{6}$/.test(destinationPincode) ? ["Destination PIN code must be 6 digits"] : []),
       ...(!["yes", "no"].includes(invoiceValue) ? ["invoice_available must be yes or no"] : []),
       ...(!["cod", "prepaid"].includes(paymentValue) ? ["payment_mode must be COD or Prepaid"] : []),
-      ...(paymentValue === "cod" && (!get("cod_amount") || Number(get("cod_amount")) <= 0) ? ["COD amount must be greater than 0"] : []),
+      ...(paymentValue === "cod" && (!Number.isFinite(Number(get("cod_amount"))) || Number(get("cod_amount")) <= 0) ? ["COD amount must be greater than 0"] : []),
       ...(Number(get("shipment_value")) >= EWAY_THRESHOLD ? ["This value requires an E-Way Bill number and file; bulk upload cannot attach those documents. Book this shipment individually."] : []),
     ];
-    const key = `${from.toLowerCase()}|${to.toLowerCase()}|${get("description").toLowerCase()}|${get("dc_number").toLowerCase()}`;
-    if (!unique.has(key)) unique.set(key, { id: `bulk-${rowIndex + 1}`, sourceRow: rowIndex + 2, boxLengthCm: sizes[0], boxWidthCm: sizes[1], boxHeightCm: sizes[2], from, to, consignor: get("consignor"), consignee: get("consignee"), consignorPhone: normalizePhone(get("consignor_phone")), consigneePhone: normalizePhone(get("consignee_phone")), description: get("description"), weight: get("weight_kg"), pieces: get("pieces"), shipmentValue: get("shipment_value"), originPincode: get("origin_pincode"), destinationPincode, originCity: get("origin_city"), originState: get("origin_state"), destinationCity: get("destination_city"), destinationState: get("destination_state"), invoiceAvailable: invoiceValue === "yes", invoice: null, courier: "delhivery", paymentMode, codAmount: get("cod_amount"), dcNumber: get("dc_number"), dcDate: get("dc_date"), dcSeller: get("dc_seller"), dcBuyer: get("dc_buyer"), dcValue: get("dc_value"), dcReason: get("dc_reason"), ewayBill: null, ewayBillAvailable: get("eway_bill_available").toLowerCase() === "yes", errors });
-    else { const existing = unique.get(key); if (existing) existing.errors = [...existing.errors, `Duplicate shipment row ${rowIndex + 2} was merged`]; }
+    return { id: `bulk-${sourceRow - 1}`, sourceRow, boxLengthCm: sizes[0], boxWidthCm: sizes[1], boxHeightCm: sizes[2], from, to, consignor: get("consignor"), consignee: get("consignee"), consignorPhone: normalizePhone(get("consignor_phone")), consigneePhone: normalizePhone(get("consignee_phone")), description: get("description"), weight: get("weight_kg"), pieces: get("pieces"), shipmentValue: get("shipment_value"), originPincode: get("origin_pincode"), destinationPincode, originCity: get("origin_city"), originState: get("origin_state"), destinationCity: get("destination_city"), destinationState: get("destination_state"), invoiceAvailable: invoiceValue === "yes", invoice: null, courier: "delhivery", paymentMode, codAmount: get("cod_amount"), dcNumber: get("dc_number"), dcDate: get("dc_date"), dcSeller: get("dc_seller"), dcBuyer: get("dc_buyer"), dcValue: get("dc_value"), dcReason: get("dc_reason"), ewayBill: null, ewayBillAvailable: get("eway_bill_available").toLowerCase() === "yes", errors };
   });
-  return [...unique.values()];
 };
 
 const downloadText = (name: string, content: string, type = "text/plain") => {
@@ -376,7 +381,8 @@ export default function ShipmentBooking() {
   const [validatingBulkFile, setValidatingBulkFile] = useState(false);
   const [bulkNotice, setBulkNotice] = useState("");
   const [bulkBatchId, setBulkBatchId] = useState("");
-  const [bulkResult, setBulkResult] = useState({ created: 0, failed: 0 });
+  const [bulkOutcomes, setBulkOutcomes] = useState<BulkBookingOutcome[]>([]);
+  const bulkRun = useRef(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [bulkQuotes, setBulkQuotes] = useState<Record<string, PssQuote | null>>({});
   const [bulkQuoteLoading, setBulkQuoteLoading] = useState(false);
@@ -703,8 +709,8 @@ export default function ShipmentBooking() {
               provider_account_id: courier?.accountId || undefined,
               account_code: courier?.accountCode || "other",
               actual_weight_kg: Number(row.weight) || 1,
-            dimensions: bulkPackageFields(row).dimensions,
-              volumetric_weight_kg: bulkPackageFields(row).volumetric_weight_kg,
+              ...bulkPackageFields(row),
+              ...bulkCommercialFields(row, selectedSavedPickupId),
               invoice_value: Number(row.shipmentValue) || 0,
               origin_pincode: row.originPincode,
               destination_pincode: row.destinationPincode,
@@ -725,7 +731,7 @@ export default function ShipmentBooking() {
       if (!cancelled) setBulkQuoteLoading(false);
     });
     return () => { cancelled = true; window.clearTimeout(loadingTimer); };
-  }, [showBulkReview, bulkRows, accountPolicies, couriers]);
+  }, [showBulkReview, bulkRows, accountPolicies, couriers, selectedSavedPickupId]);
 
   useEffect(() => {
     const menu = document.querySelector('[role="listbox"]');
@@ -879,7 +885,7 @@ export default function ShipmentBooking() {
       if (!parsed.length) { setBulkNotice("No shipment rows found. Download the template and add at least one shipment."); return; }
       setBulkBatchId(crypto.randomUUID());
       setBulkRows(parsed);
-      setBulkNotice(`${parsed.length} unique shipment${parsed.length === 1 ? "" : "s"} ready for review`);
+      setBulkNotice(`${parsed.length} shipment row${parsed.length === 1 ? "" : "s"} ready for review`);
     } catch (error) {
       if (fileValidationVersion.current !== validation) return;
       const detail = error instanceof Error && error.message.startsWith("CSV row ") ? error.message : `This ${extension?.toUpperCase() ?? "file"} could not be read. Please check the template and try again.`;
@@ -1115,51 +1121,80 @@ export default function ShipmentBooking() {
       setSingleSubmitting(false);
     }
   };
+  const postBulkBooking = async (sourceRow: number, attempt: BulkBookingRequest): Promise<BulkBookingOutcome> => {
+    try {
+      const result = await pssApi<{ data: Parameters<typeof bulkBookingConfirmation>[0] & { id?: string } }>("/v1/shipments", {
+        method: "POST", headers: { "Idempotency-Key": attempt.key }, body: attempt.body,
+      });
+      if (!result.data?.id) return { sourceRow, status: "failed", message: "The booking response was incomplete.", retry: attempt };
+      return { sourceRow, status: bulkBookingConfirmation(result.data) };
+    } catch (error) {
+      const details = getPssErrorDetails(error, "The booking could not be saved.");
+      const reusable = ["network", "server", "auth"].includes(details.category) || details.providerCode === "BOOKING_IN_PROGRESS";
+      return { sourceRow, status: "failed", message: details.message, requestId: details.requestId, retry: reusable ? attempt : undefined };
+    }
+  };
+  const retryBulkRows = async () => {
+    if (bulkRun.current) return;
+    const rows = bulkOutcomes.flatMap(row => row.status === "failed" && row.retry ? [{ sourceRow: row.sourceRow, attempt: row.retry }] : []);
+    if (!rows.length) return;
+    bulkRun.current = true;
+    setBulkSubmitting(true);
+    try {
+      const updates = await runBulkBookingRows(rows, ({ sourceRow, attempt }) => postBulkBooking(sourceRow, attempt));
+      setBulkOutcomes(current => mergeBulkBookingRetries(current, updates));
+    } finally {
+      bulkRun.current = false;
+      setBulkSubmitting(false);
+    }
+  };
   const confirmBulkProduction = async () => {
     const validRows = bulkRows.filter((row) => !row.errors.length);
     if (kycStatus?.approved !== true) { setBookingNotice(kycStatus ? "Complete client verification before booking shipments." : "Client verification is still loading. Please wait before booking."); return; }
-    if (bulkSubmitting || !validRows.length || validRows.some((row) => row.invoiceAvailable && !row.invoice)) return;
+    if (bulkRun.current || bulkQuoteLoading || !validRows.length || validRows.some((row) => !bulkQuotes[row.id]?.quote_id || (row.invoiceAvailable && !row.invoice))) return;
+    bulkRun.current = true;
     setBulkSubmitting(true);
     const batchId = bulkBatchId || crypto.randomUUID();
     setBulkBatchId(batchId);
     setBookingNotice("Saving bulk bookings securely…");
     try {
-      const results = await Promise.allSettled(validRows.map(async (row) => {
-        const selectedCourier = couriers.find((courier) => courier.id === row.courier) || couriers[0];
-        let invoiceDocuments: Array<{ name: string; content_type: string; body_base64: string; invoice_number: string }> = [];
-        if (row.invoice) { const contentType = documentContentType(row.invoice); if (!contentType) throw new Error(`Unsupported invoice format: ${row.invoice.name}`); invoiceDocuments = [{ name: row.invoice.name, content_type: contentType, body_base64: await fileAsBase64(row.invoice), invoice_number: row.invoice.name }]; }
-        const shipment = await pssApi<{ data: { id: string } }>("/v1/shipments", {
-          method: "POST",
-          headers: { "Idempotency-Key": `${batchId}-${row.id}-shipment` },
-          body: JSON.stringify({
-            order_id: `${batchId}-${row.id}`,
-            invoice_reference: row.dcNumber || undefined,
-            ...bulkPackageFields(row),
-            description: row.description || row.consignor || row.from,
-            origin: row.from,
-            destination: row.to,
-            origin_address: { name: row.consignor || row.from, phone: row.consignorPhone, line: row.from, city: row.originCity, state: row.originState, pincode: row.originPincode, country: "India" },
-            destination_address: { name: row.consignee || row.to, phone: row.consigneePhone, line: row.to, city: row.destinationCity, state: row.destinationState, pincode: row.destinationPincode, country: "India" },
-            consignee: row.consignee || row.to,
-            total_weight_kg: Number(row.weight) || 1,
+      const results = await runBulkBookingRows(validRows, async (row): Promise<BulkBookingOutcome> => {
+        try {
+          const selectedCourier = couriers.find((courier) => courier.id === row.courier) || couriers[0];
+          let invoiceDocuments: Array<{ name: string; content_type: string; body_base64: string; invoice_number: string }> = [];
+          if (row.invoice) { const contentType = documentContentType(row.invoice); if (!contentType) throw new Error(`Unsupported invoice format: ${row.invoice.name}`); invoiceDocuments = [{ name: row.invoice.name, content_type: contentType, body_base64: await fileAsBase64(row.invoice), invoice_number: row.invoice.name }]; }
+          const attempt = {
+            key: `${batchId}-${row.id}-shipment`,
+            body: JSON.stringify({
+              order_id: `${batchId}-${row.id}`,
+              invoice_reference: row.dcNumber || undefined,
+              ...bulkPackageFields(row),
+              description: row.description || row.consignor || row.from,
+              origin: row.from,
+              destination: row.to,
+              origin_address: { name: row.consignor || row.from, phone: row.consignorPhone, line: row.from, city: row.originCity, state: row.originState, pincode: row.originPincode, country: "India" },
+              destination_address: { name: row.consignee || row.to, phone: row.consigneePhone, line: row.to, city: row.destinationCity, state: row.destinationState, pincode: row.destinationPincode, country: "India" },
+              consignee: row.consignee || row.to,
+              total_weight_kg: Number(row.weight) || 1,
 
-            declared_value: Number(row.shipmentValue) || 0,
-            provider: "delhivery",
-            warehouse_id: selectedSavedPickupId || undefined,
-            provider_account_id: selectedCourier?.accountId || undefined,
-            pricing_quote_id: bulkQuotes[row.id]?.quote_id,
-            payment_mode: row.paymentMode,
-            invoice_documents: invoiceDocuments,
-          }),
-        });
-        return shipment;
-      }));
-      const created = results.filter((result) => result.status === "fulfilled").length;
-      const failed = results.length - created;
-      setBulkResult({ created, failed });
+              declared_value: Number(row.shipmentValue) || 0,
+              provider: "delhivery",
+              ...bulkCommercialFields(row, selectedSavedPickupId),
+              provider_account_id: selectedCourier?.accountId || undefined,
+              pricing_quote_id: bulkQuotes[row.id]?.quote_id,
+              invoice_documents: invoiceDocuments,
+            }),
+          };
+          return await postBulkBooking(row.sourceRow, attempt);
+        } catch {
+          return { sourceRow: row.sourceRow, status: "failed", message: "The invoice could not be read. Choose a valid PDF, JPG, or PNG." };
+        }
+      });
+      setBulkOutcomes(results);
       setBulkCompleted(true);
-      setBookingNotice(failed ? `${created} booking${created === 1 ? " was" : "s were"} created; ${failed} row${failed === 1 ? " needs" : "s need"} retrying.` : `${created} bookings were created with attached invoices uploaded.`);
+      setBookingNotice("");
     } finally {
+      bulkRun.current = false;
       setBulkSubmitting(false);
     }
   };
@@ -1198,7 +1233,19 @@ export default function ShipmentBooking() {
     return <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center space-y-5 py-20 text-center"><span className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-600"><Check className="h-7 w-7" /></span><div><h1 className="text-2xl font-semibold tracking-tight">{singleProviderPending ? "Booking accepted" : "Booking confirmed"}</h1><p className="mt-2 text-sm text-muted-foreground">{singleProviderPending ? "Delhivery accepted the shipment. The LR/AWB is being published and will appear here as soon as the provider makes it available." : "The shipment was booked with Delhivery and the LR/AWB is available."}</p></div><div className="w-full rounded-xl border border-border bg-card p-4 text-left shadow-xs"><div className="flex items-center justify-between text-sm"><span className="text-muted-foreground">Service</span><span className="font-semibold">Delhivery B2B</span></div><div className="mt-2 flex items-center justify-between text-sm"><span className="text-muted-foreground">Pickup scheduling</span><span className="font-semibold">Handled separately</span></div><div className="mt-2 flex items-center justify-between text-sm"><span className="text-muted-foreground">PSS billed amount</span><span className="font-semibold">{bookingAmount !== null ? `₹${bookingAmount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "Shown on invoice"}</span></div></div><p role="status" className="text-xs text-primary">{bookingNotice}</p><button type="button" onClick={resetBooking} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground hover:bg-primary/90"><Package className="h-4 w-4" /> Book another shipment</button></div>;
   }
 
-if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center space-y-5 py-20 text-center"><span className={`flex h-14 w-14 items-center justify-center rounded-full ${bulkResult.failed ? "bg-amber-500/10 text-amber-600" : "bg-emerald-500/10 text-emerald-600"}`}>{bulkResult.failed ? <TriangleAlert className="h-7 w-7" /> : <Check className="h-7 w-7" />}</span><div><h1 className="text-2xl font-semibold tracking-tight">{bulkResult.failed ? "Bulk booking needs attention" : "Bulk bookings confirmed"}</h1><p className="mt-2 text-sm text-muted-foreground">{bulkResult.created} booking{bulkResult.created === 1 ? "" : "s"} saved successfully; {bulkResult.failed} failed row{bulkResult.failed === 1 ? "" : "s"} can be retried safely.</p></div><p role="status" className="text-xs text-primary">{bookingNotice}</p><button type="button" onClick={() => { setBulkCompleted(false); setBulkSubmitting(false); setShowBulkReview(false); setBulkRows([]); setBulkFile(null); setBulkBatchId(""); setBulkResult({ created: 0, failed: 0 }); setBulkNotice(""); setBookingNotice(""); }} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-4 w-4" /> Upload another file</button></div>;
+  if (bulkCompleted) {
+    const result = summarizeBulkBookings(bulkOutcomes);
+    const skipped = bulkRows.length - bulkOutcomes.length;
+    return <div className="mx-auto flex w-full max-w-xl flex-col items-center space-y-5 py-12 text-center">
+      <h1 className="text-2xl font-semibold tracking-tight">{result.failed ? "Bulk booking needs attention" : result.pending ? "Bulk bookings submitted" : "Bulk bookings confirmed"}</h1>
+      <p role="status" className="text-sm text-muted-foreground">{result.confirmed} confirmed · {result.pending} awaiting LR/AWB · {result.failed} need attention{skipped ? ` · ${skipped} invalid rows not submitted` : ""}</p>
+      {result.pending > 0 && <p className="text-xs text-muted-foreground">Check All Shipments for pending LR/AWB numbers. Don’t upload these rows again.</p>}
+      {result.failed > 0 && <ul className="w-full space-y-2 text-left text-sm">{bulkOutcomes.map(row => row.status === "failed" && <li key={row.sourceRow} className="rounded-lg border border-border p-3"><strong>Row {row.sourceRow}:</strong> {row.message}{row.requestId && <span className="block text-xs text-muted-foreground">Request ID: {row.requestId}</span>}</li>)}</ul>}
+      {result.retryable > 0 && <button type="button" disabled={bulkSubmitting} onClick={() => void retryBulkRows()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60">{bulkSubmitting ? "Retrying…" : `Retry ${result.retryable} unresolved rows`}</button>}
+      {result.failed > result.retryable && <p className="text-xs text-muted-foreground">Check All Shipments before uploading a correction. Exclude confirmed and pending rows from any new file.</p>}
+      <button type="button" disabled={bulkSubmitting} onClick={() => { setBulkCompleted(false); setShowBulkReview(false); setBulkRows([]); setBulkFile(null); setBulkBatchId(""); setBulkOutcomes([]); setBulkNotice(""); setBookingNotice(""); }} className="rounded-lg border border-border px-4 py-2 text-sm font-semibold disabled:opacity-60">Upload another file</button>
+    </div>;
+  }
 
   if (showBulkReview) {
     const failedCount = bulkRows.filter((row) => row.errors.length).length;
@@ -1212,7 +1259,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
         {failedCount > 0 && <div className="flex flex-col gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-destructive">{failedCount} booking{failedCount === 1 ? "" : "s"} failed validation</p><p className="mt-1 text-xs text-muted-foreground">These rows cannot be assigned because one or more required fields are invalid. Courier serviceability is checked when enabled.</p></div><button type="button" onClick={downloadFailedRows} className="inline-flex h-8 items-center justify-center gap-2 rounded-lg border border-destructive/20 bg-background px-3 text-xs font-semibold text-destructive hover:bg-destructive/5"><Download className="h-3.5 w-3.5" /> Download failed rows</button></div>}
         <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"><div className="hidden grid-cols-[1.3fr_1.3fr_1fr_180px] gap-4 border-b border-border bg-muted/40 px-4 py-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground md:grid"><span>From</span><span>To</span><span>Payment</span><span>Courier</span></div><div className="divide-y divide-border">{bulkRows.map((row) => <div key={row.id} className={`grid gap-3 px-4 py-4 md:grid-cols-[1.3fr_1.3fr_1fr_180px] md:items-center ${row.errors.length ? "bg-destructive/3" : ""}`}><div><p className="text-sm font-semibold">{row.from || "Missing from address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.originPincode || "—"}</p></div><div><p className="text-sm font-semibold">{row.to || "Missing to address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.destinationPincode || "—"}</p></div><div><span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${row.paymentMode === "COD" ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : "bg-muted text-muted-foreground"}`}>{row.paymentMode}{row.paymentMode === "COD" && ` · ₹${row.codAmount}`}</span>{!row.invoiceAvailable && <p className="mt-2 text-[11px] text-violet-600">DC will be generated automatically</p>}</div><div>{row.errors.length ? <div><span className="inline-flex rounded-full bg-destructive/10 px-2 py-1 text-[11px] font-semibold text-destructive">Failed</span><p className="mt-2 text-[11px] leading-4 text-destructive">{row.errors.join(" · ")}</p></div> : <div className="relative"><button type="button" aria-label={`Courier for ${row.from} to ${row.to}`} aria-expanded={bulkRowCourierMenuOpen === row.id} onClick={() => setBulkRowCourierMenuOpen((open) => open === row.id ? null : row.id)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={row.courier ? "text-foreground" : "text-muted-foreground"}>{row.courier ? couriers.find((courier) => courier.id === row.courier)?.name : "Select courier"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkRowCourierMenuOpen === row.id ? "rotate-180" : ""}`} /></button>{bulkRowCourierMenuOpen === row.id && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full min-w-48 overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: "" } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!row.courier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select courier</button>{couriers.map((courier) => <button type="button" role="option" aria-selected={row.courier === courier.id} key={courier.id} onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: courier.id } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${row.courier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">{courier.rate}</span></button>)}</div>}</div>}{!row.errors.length && row.invoiceAvailable && <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-primary"><Upload className="h-3 w-3" />{row.invoice ? row.invoice.name : "Upload invoice"}<input type="file" accept=".pdf,.jpg,.jpeg,.png" className="hidden" onChange={(event) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, invoice: event.target.files?.[0] || null } : item))} /></label>}</div></div>)}</div></div>
         {editingBulkRow && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setEditingBulkRow(null)}><div className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between"><div><h2 className="text-base font-semibold">Edit shipment row</h2><p className="mt-1 text-xs text-muted-foreground">Correct the row, then validate it again before assigning a courier.</p></div><button type="button" aria-label="Close row editor" onClick={() => setEditingBulkRow(null)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent"><X className="h-4 w-4" /></button></div>{(() => { const row = bulkRows.find((item) => item.id === editingBulkRow); if (!row) return null; const setRow = (key: keyof BulkShipment, value: string) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, [key]: value } : item)); return <div className="mt-4 grid grid-cols-2 gap-3"><input aria-label="Bulk row origin address" className={field} placeholder="From" value={row.from} onChange={(event) => setRow("from", event.target.value)} /><input aria-label="Bulk row destination address" className={field} placeholder="To" value={row.to} onChange={(event) => setRow("to", event.target.value)} /><BulkPincodeField label="Origin PIN" value={row.originPincode} onChange={(value) => setRow("originPincode", value)} /><BulkPincodeField label="Destination PIN" value={row.destinationPincode} onChange={(value) => setRow("destinationPincode", value)} /><input aria-label="Bulk row product description" className={`${field} col-span-2`} placeholder="Description" value={row.description} onChange={(event) => setRow("description", event.target.value)} /><input aria-label="Bulk row weight in kilograms" className={field} placeholder="Weight (kg)" value={row.weight} onChange={(event) => setRow("weight", event.target.value)} /><input aria-label="Bulk row pieces or boxes" className={field} placeholder="Pieces" value={row.pieces} onChange={(event) => setRow("pieces", event.target.value)} /><div className="col-span-2 flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => setEditingBulkRow(null)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Done editing</button></div></div>; })()}</div></div>}
-        <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">{readyRows.length} valid shipment{readyRows.length === 1 ? "" : "s"} ready. Assign a courier, attach required invoices, and confirm the PSS debit before booking.</p><button type="button" onClick={() => void confirmBulkProduction()} disabled={bulkSubmitting || bulkQuoteLoading || readyRows.length === 0 || readyRows.some((row) => !row.courier || (row.invoiceAvailable && !row.invoice) || !bulkQuotes[row.id])} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bulkSubmitting ? "Saving bulk bookings…" : "Confirm bulk bookings"}</button></div>
+        <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">{readyRows.length} valid shipment{readyRows.length === 1 ? "" : "s"} ready. Assign a courier, attach required invoices, and confirm the PSS debit before booking.</p><button type="button" onClick={() => void confirmBulkProduction()} disabled={bulkSubmitting || bulkQuoteLoading || readyRows.length === 0 || readyRows.some((row) => !row.courier || (row.invoiceAvailable && !row.invoice) || !bulkQuotes[row.id]?.quote_id)} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bulkSubmitting ? "Saving bulk bookings…" : "Confirm bulk bookings"}</button></div>
       </div>
     );
   }
@@ -1276,7 +1323,7 @@ if (bulkCompleted) return <div className="mx-auto flex w-full max-w-xl flex-col 
       </form>
 
       {pendingDelete && <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm" onClick={() => setPendingDelete(null)}><div role="dialog" aria-modal="true" aria-labelledby="delete-saved-title" className="w-full max-w-sm rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start gap-3"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive"><TriangleAlert className="h-4 w-4" /></span><div><h2 id="delete-saved-title" className="text-sm font-semibold">Delete saved {pendingDelete} address?</h2><p className="mt-1 text-xs leading-5 text-muted-foreground">This removes the saved shortcut permanently. Your current form fields will not be changed.</p></div></div><div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setPendingDelete(null)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Cancel</button><button type="button" onClick={confirmDelete} className="rounded-lg bg-destructive px-3 py-2 text-xs font-semibold text-destructive-foreground hover:bg-destructive/90">Delete address</button></div></div></div>}
-      {bulkOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setBulkOpen(false)}><div className="w-full max-w-2xl rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start justify-between"><div><div className="mb-1 flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /><h2 className="text-base font-semibold">Bulk shipment upload</h2></div><p className="text-xs text-muted-foreground">Upload one shipment per row. Valid rows are saved after review.</p></div><button type="button" aria-label="Close bulk upload" onClick={() => setBulkOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"><X className="h-4 w-4" /></button></div><div className="mt-5 rounded-xl border border-dashed border-primary/40 bg-primary/3 p-5 text-center"><input ref={bulkFileRef} type="file" accept=".csv,.xlsx" className="hidden" onChange={(event) => { fileValidationVersion.current++; setValidatingBulkFile(false); setBulkFile(event.target.files?.[0] || null); setBulkRows([]); setBulkBatchId(""); setBulkNotice(""); }} /><button type="button" onClick={() => bulkFileRef.current?.click()} className="inline-flex items-center gap-2 rounded-lg border border-input bg-background px-3 py-2 text-xs font-semibold hover:bg-accent"><FileText className="h-3.5 w-3.5 text-primary" />{bulkFile ? bulkFile.name : "Choose CSV or XLSX"}</button><p className="mt-2 text-[11px] text-muted-foreground">Required: from/to addresses, origin/destination city, state and PIN, contacts, description, weight, pieces, invoice status, payment mode.</p></div><div className="mt-4 flex flex-wrap items-center justify-between gap-2"><button type="button" onClick={downloadBulkTemplate} className="inline-flex items-center gap-2 text-xs font-semibold text-primary hover:underline"><Download className="h-3.5 w-3.5" /> Download template</button><button type="button" onClick={parseBulkFile} disabled={validatingBulkFile} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> {validatingBulkFile ? "Validating…" : "Validate file"}</button></div>{bulkNotice && <p className="mt-3 text-xs font-medium text-primary">{bulkNotice}</p>}{bulkRows.length > 0 && <div className="mt-4 rounded-xl border border-border bg-muted/30 p-3"><div className="flex items-center justify-between text-xs"><span><span className="font-semibold text-foreground">{bulkRows.length}</span> unique shipments detected</span><span className="text-destructive">{bulkRows.filter((row) => row.errors.length).length} failed</span></div><div className="mt-3 flex justify-end"><button type="button" onClick={() => { setBulkOpen(false); setShowBulkReview(true); }} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90">Review shipments <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></button></div></div>}</div></div>}
+      {bulkOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setBulkOpen(false)}><div className="w-full max-w-2xl rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start justify-between"><div><div className="mb-1 flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /><h2 className="text-base font-semibold">Bulk shipment upload</h2></div><p className="text-xs text-muted-foreground">Upload one shipment per row. Valid rows are saved after review.</p></div><button type="button" aria-label="Close bulk upload" onClick={() => setBulkOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"><X className="h-4 w-4" /></button></div><div className="mt-5 rounded-xl border border-dashed border-primary/40 bg-primary/3 p-5 text-center"><input ref={bulkFileRef} type="file" accept=".csv,.xlsx" className="hidden" onChange={(event) => { fileValidationVersion.current++; setValidatingBulkFile(false); setBulkFile(event.target.files?.[0] || null); setBulkRows([]); setBulkBatchId(""); setBulkNotice(""); }} /><button type="button" onClick={() => bulkFileRef.current?.click()} className="inline-flex items-center gap-2 rounded-lg border border-input bg-background px-3 py-2 text-xs font-semibold hover:bg-accent"><FileText className="h-3.5 w-3.5 text-primary" />{bulkFile ? bulkFile.name : "Choose CSV or XLSX"}</button><p className="mt-2 text-[11px] text-muted-foreground">Required: from/to addresses, origin/destination city, state and PIN, contacts, description, weight, pieces, invoice status, payment mode.</p></div><div className="mt-4 flex flex-wrap items-center justify-between gap-2"><button type="button" onClick={downloadBulkTemplate} className="inline-flex items-center gap-2 text-xs font-semibold text-primary hover:underline"><Download className="h-3.5 w-3.5" /> Download template</button><button type="button" onClick={parseBulkFile} disabled={validatingBulkFile} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> {validatingBulkFile ? "Validating…" : "Validate file"}</button></div>{bulkNotice && <p className="mt-3 text-xs font-medium text-primary">{bulkNotice}</p>}{bulkRows.length > 0 && <div className="mt-4 rounded-xl border border-border bg-muted/30 p-3"><div className="flex items-center justify-between text-xs"><span><span className="font-semibold text-foreground">{bulkRows.length}</span> shipment rows detected</span><span className="text-destructive">{bulkRows.filter((row) => row.errors.length).length} failed</span></div><div className="mt-3 flex justify-end"><button type="button" onClick={() => { setBulkOpen(false); setShowBulkReview(true); }} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90">Review shipments <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></button></div></div>}</div></div>}
 
       {dcOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setDcOpen(false)}><div className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(e) => e.stopPropagation()}><div className="mb-5 flex items-start justify-between"><div><div className="mb-1 flex items-center gap-2"><FileText className="h-4 w-4 text-primary" /><h2 className="text-base font-semibold">Create Delivery Challan</h2></div><p className="text-xs text-muted-foreground">A simple document for shipments without an invoice.</p></div><button type="button" aria-label="Close" onClick={() => setDcOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"><X className="h-4 w-4" /></button></div><div className="grid max-h-[65vh] grid-cols-2 gap-3 overflow-y-auto pr-1"><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Challan number<input id="dc-number" required className={field} placeholder="Challan number" value={dc.number} onChange={(e) => update(setDc, "number", e.target.value)} /></label><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Challan date<input id="dc-date" required className={field} type="date" value={dc.date} onChange={(e) => update(setDc, "date", e.target.value)} /></label><label className="col-span-2 grid gap-1 text-xs font-semibold text-muted-foreground">Seller / consignor name<input id="dc-seller" required className={field} placeholder="Seller / consignor name" value={dc.seller} onChange={(e) => update(setDc, "seller", e.target.value)} /></label><label className="col-span-2 grid gap-1 text-xs font-semibold text-muted-foreground">Buyer / consignee name<input id="dc-buyer" required className={field} placeholder="Buyer / consignee name" value={dc.buyer} onChange={(e) => update(setDc, "buyer", e.target.value)} /></label><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Shipment value (₹)<input id="dc-value" required className={field} placeholder="Shipment value (₹)" type="number" value={dc.value} onChange={(e) => update(setDc, "value", e.target.value)} /></label><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Reason for transport<input id="dc-reason" required className={field} placeholder="Reason for transport" value={dc.reason} onChange={(e) => update(setDc, "reason", e.target.value)} /></label></div><div className="mt-5 flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => setDcOpen(false)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Cancel</button><button type="button" onClick={downloadDc} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Download className="h-3.5 w-3.5" /> Save & download DC</button></div></div></div>}
       {invoicePromptOpen && <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" role="presentation"><div role="dialog" aria-modal="true" aria-labelledby="invoice-required-title" className="w-full max-w-md rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl"><div className="flex items-start gap-3"><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"><FileText className="h-5 w-5" /></span><div><h2 id="invoice-required-title" className="text-base font-semibold">Invoice required before review</h2><p className="mt-1 text-sm leading-5 text-muted-foreground">Delhivery B2B requires an invoice for this shipment. This booking is paused here; upload the invoice when ready and the form will remain open.</p></div></div><div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setInvoicePromptOpen(false)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Keep editing</button><button type="button" onClick={() => fileRef.current?.click()} className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> Upload invoice</button></div></div></div>}

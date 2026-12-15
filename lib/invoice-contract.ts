@@ -4,6 +4,26 @@ export function invoiceNumberForLr(lrNumber: unknown, fallback = "PENDING-REFERE
   return `INV-${safe}`;
 }
 
+type StatementReference = {
+  id?: string;
+  invoice_number?: string | null;
+  lr_number?: string | null;
+  master_awb?: string | null;
+  tracking_number?: string | null;
+  linked_shipment_id?: string | null;
+  shipment_link_status?: string | null;
+};
+
+export function statementInvoiceNumber(record: StatementReference) {
+  const refs = [record.lr_number, record.master_awb, record.tracking_number].map((value) => String(value ?? "").trim());
+  const linked = record.shipment_link_status === "linked" || Boolean(record.linked_shipment_id);
+  if (record.shipment_link_status === "unlinked" || record.linked_shipment_id === null || (!linked && !refs[0])) return invoiceNumberForLr(undefined);
+  const saved = String(record.invoice_number ?? "").trim();
+  const internalId = [record.id, record.linked_shipment_id].some((value) => value && saved === `INV-${value}`);
+  const placeholder = /^INV-(?:SHIPMENT|PENDING-REFERENCE|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(saved);
+  return saved && !internalId && !placeholder ? saved : invoiceNumberForLr(refs.find(Boolean));
+}
+
 export function cycleInvoiceNumber(start: string, end: string) {
   return `PSS-BILL-${start}-${end}`;
 }

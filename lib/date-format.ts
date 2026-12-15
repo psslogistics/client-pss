@@ -11,6 +11,17 @@ export function shiftLocalDays(value: Date, days: number) {
   return localDateInput(next);
 }
 
+/** Inclusive local calendar days and their exact, half-open UTC interval. */
+export function localBillingRange(days: number, now: Date) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - (days - 1));
+  const endBefore = new Date(now);
+  endBefore.setHours(0, 0, 0, 0);
+  endBefore.setDate(endBefore.getDate() + 1);
+  return { start: localDateInput(start), end: localDateInput(now), startAt: start.toISOString(), endBefore: endBefore.toISOString() };
+}
+
 /** Client-facing calendar dates are always rendered as DD-MM-YYYY. */
 export function formatDate(value: unknown, fallback = "Not provided") {
   const raw = String(value ?? "").trim();

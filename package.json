@@ -16,6 +16,7 @@
     "lint": "eslint",
     "test:domain": "node --experimental-strip-types tools/domain-contract-acceptance.mjs",
     "test:billing": "node tools/billing-contract-acceptance.mjs",
+    "test:billing-artifact": "node --experimental-strip-types --experimental-loader ./tools/ts-alias-loader.mjs --test tools/billing-export-artifact.test.mjs",
     "test:pdf": "node --experimental-strip-types --experimental-loader ./tools/ts-alias-loader.mjs tools/pdf-contract-acceptance.mjs",
     "test:label-pdf": "node --experimental-strip-types --experimental-loader ./tools/ts-alias-loader.mjs tools/label-pdf-contract-acceptance.mjs",
     "test:safety": "node tools/client-safety-acceptance.mjs",
