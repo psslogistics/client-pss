@@ -5,12 +5,11 @@ import { Calculator, ChevronDown } from "lucide-react";
 import { pssApi } from "@/lib/pss-api";
 import { delhiveryB2BAccountLabel } from "@/lib/client-pricing-data";
 import { blankRateCheckBoxGroup, maxRateCheckBoxGroups, rateCheckPackages, type RateCheckBoxGroup } from "@/lib/rate-check-packages";
+import { readRateCheckQuote, type RateCheckQuote } from "@/lib/rate-check-quote";
 import { PincodeLocationHint, usePincodeLocation } from "@/components/ui/pincodeLocation";
 
 const field = "h-10 w-full rounded-lg border border-input bg-background px-3 text-sm outline-none focus:border-primary";
-type Line = { code: string; label: string; amount: number; marker?: "*" };
 type Account = { id: string; provider: string; account_name: string; account_type?: string; status?: string; enabled?: boolean; explicitly_configured?: boolean; eligible_for_quotes?: boolean };
-type Quote = { provider_account_id?: string | null; provider_account_name?: string | null; account_code?: string; pricing_matrix_fallback?: boolean; pricing_matrix_scope?: string; lane: string; chargeableWeightKg: number; oda?: boolean; opa?: boolean; total: number; lines: Line[] };
 type RiskType = "owner" | "carrier";
 
 const publicServiceLabel = "PSS Delhivery B2B service";
@@ -28,7 +27,7 @@ export default function PssRateCheck() {
   const [accountsLoading, setAccountsLoading] = useState(true);
   const [accountsUnavailable, setAccountsUnavailable] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState("all");
-  const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [quotes, setQuotes] = useState<RateCheckQuote[]>([]);
   const requestId = useRef(0);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -72,8 +71,9 @@ export default function PssRateCheck() {
     setLoading(true); setError(""); setQuotes([]);
     try {
       const results = await Promise.allSettled(requestedAccounts.map(async (account) => {
-        const response = await pssApi<{ data: Quote }>("/v1/pricing/quotes", { method: "POST", body: JSON.stringify({ origin_pincode: form.origin_pincode, destination_pincode: form.destination_pincode, actual_weight_kg: weight, dimensions, volumetric_weight_kg: volumeWeightKg, invoice_value: invoiceValue, ...(account ? { provider_account_id: account.id } : {}), payment_mode: paymentMode, appointment_delivery: appointmentDelivery, csd_army_mall: Boolean(deliveryService), delivery_service: deliveryService || undefined, include_insurance: includeInsurance, risk_type: includeInsurance ? riskType : undefined, preview_only: true }) });
-        return { ...response.data, provider_account_id: account?.id ?? response.data.provider_account_id ?? null, provider_account_name: account?.account_name ?? response.data.provider_account_name ?? null };
+        const response = await pssApi<unknown>("/v1/pricing/quotes", { method: "POST", body: JSON.stringify({ origin_pincode: form.origin_pincode, destination_pincode: form.destination_pincode, actual_weight_kg: weight, dimensions, volumetric_weight_kg: volumeWeightKg, invoice_value: invoiceValue, ...(account ? { provider_account_id: account.id } : {}), payment_mode: paymentMode, appointment_delivery: appointmentDelivery, csd_army_mall: Boolean(deliveryService), delivery_service: deliveryService || undefined, include_insurance: includeInsurance, risk_type: includeInsurance ? riskType : undefined, preview_only: true }) });
+        const quote = readRateCheckQuote(response);
+        return { ...quote, provider_account_id: account?.id ?? quote.provider_account_id ?? null, provider_account_name: account?.account_name ?? quote.provider_account_name ?? null };
       }));
       if (currentRequestId !== requestId.current) return;
       const successful = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
