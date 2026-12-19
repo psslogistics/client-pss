@@ -943,7 +943,10 @@ export default function ShipmentBooking() {
       try {
         const latest = await readExactWarehouse(pssApi, selectedSavedPickupId, controller.signal);
         if (controller.signal.aborted) return;
-        const blocker = pickupWarehouseBlock(latest, courier.accountId || courier.id, { ...pickup, name: pickupPerson.name, phone: pickupPerson.phone });
+        const refreshed = latest ? savedAddressRecord(latest) : null;
+        const blocker = pickupWarehouseBlock(latest, courier.accountId || courier.id, { ...pickup, name: pickupPerson.name, phone: pickupPerson.phone }, refreshed
+          ? { ...refreshed.address, name: refreshed.contact.name, phone: refreshed.contact.phone }
+          : null);
         if (blocker) {
           if (blocker === "changed") {
             setSelectedSavedPickupId("");
@@ -956,8 +959,7 @@ export default function ShipmentBooking() {
             changed: "The pickup warehouse address or contact changed since review. Edit the shipment, reselect the warehouse, and review the quote again.",
           }[blocker];
           // Keep the directory selection current without changing the reviewed address.
-          if (latest) {
-            const refreshed = savedAddressRecord(latest);
+          if (refreshed) {
             setSavedPickups((current) => current.map((warehouse) => warehouse.id === refreshed.id ? refreshed : warehouse));
             if (blocker !== "changed") setPickupWarehouseSnapshot(refreshed);
           }

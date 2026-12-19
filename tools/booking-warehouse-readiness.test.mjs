@@ -10,6 +10,17 @@ import {
 const pickup = { line: "12 Fixture Lane", city: "Noida", state: "Uttar Pradesh", pincode: "201301", country: "India" };
 const pickupPerson = { name: "Fixture Contact", phone: "9876501234", email: "" };
 const origin = { ...pickup, ...pickupPerson };
+
+const src = readFileSync(new URL("../components/block/shipmentBooking.tsx", import.meta.url), "utf8");
+const projection = src.slice(src.indexOf("const cleanSavedAddressLine ="), src.indexOf("// Preserve separate provider facilities"));
+assert.ok(projection.includes("const savedAddressRecord ="));
+const savedAddressRecord = new Function(ts.transpileModule(projection + "\nreturn savedAddressRecord;", {
+  compilerOptions: { target: ts.ScriptTarget.ES2022 },
+}).outputText)();
+const block = (row, accountId) => {
+  const display = savedAddressRecord(row);
+  return pickupWarehouseBlock(row, accountId, origin, { ...display.address, name: display.contact.name, phone: display.contact.phone });
+};
 const active = {
   id: "test-warehouse", name: "Fixture Facility", provider: "delhivery", provider_account_id: "account-b2b",
   provider_status: "active", provider_reference: "fixture-reference", provider_name: "Fixture Delhivery Facility",
@@ -44,16 +55,15 @@ test("provider-ready requires active Delhivery, reference and facility name; old
     { provider_reference: " " }, { provider_name: null },
   ]) {
     assert.equal(hasVerifiedDelhiveryWarehouse({ ...active, ...variation }), false);
-    assert.equal(pickupWarehouseBlock({ ...active, ...variation }, "account-b2b", origin), "unverified");
+    assert.equal(block({ ...active, ...variation }, "account-b2b"), "unverified");
   }
-  assert.equal(pickupWarehouseBlock(active, "other-account", origin), "account");
-  assert.equal(pickupWarehouseBlock({ ...active, provider_account_id: null }, "account-b2b", origin), null);
-  assert.equal(pickupWarehouseBlock(active, "account-b2b", origin), null);
-  assert.equal(pickupWarehouseBlock({ ...active, contact: "9876501235" }, "account-b2b", origin), "changed");
-  assert.equal(pickupWarehouseBlock({ ...active, pincode: "201302" }, "account-b2b", origin), "changed");
+  assert.equal(block(active, "other-account"), "account");
+  assert.equal(block({ ...active, provider_account_id: null }, "account-b2b"), null);
+  assert.equal(block(active, "account-b2b"), null);
+  assert.equal(block({ ...active, contact: "9876501235" }, "account-b2b"), "changed");
+  assert.equal(block({ ...active, pincode: "201302" }, "account-b2b"), "changed");
 });
 
-const src = readFileSync(new URL("../components/block/shipmentBooking.tsx", import.meta.url), "utf8");
 const handler = src.slice(src.indexOf("  const confirmSingle ="), src.indexOf("  const postBulkBooking ="));
 assert.ok(handler.startsWith("  const confirmSingle ="));
 const compiled = ts.transpileModule(handler + "\nreturn confirmSingle;", { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -75,7 +85,7 @@ function fixture(read) {
     selectedSavedPickupId: active.id, selectedSavedConsigneeId: "fixture-destination", setWarehouseCheckNotice: captureNotice,
     setBookingNotice: captureNotice, setBookingDiagnostic: noop, setSingleSubmitting: noop, setBookingPhase: value => phases.push(value),
     setSelectedSavedPickupId: value => selection.push(value), setPickupWarehouseSnapshot: noop, setSavedPickups: noop,
-    readExactWarehouse, pickupWarehouseBlock, savedAddressRecord: row => row,
+    readExactWarehouse, pickupWarehouseBlock, savedAddressRecord,
     pssApi: async (path, init = {}) => {
       calls.push({ path, init });
       if (path.startsWith("/v1/warehouses/")) return read();
@@ -83,7 +93,7 @@ function fixture(read) {
       throw new Error("Unexpected request");
     },
     pickup, pickupPerson, delivery: { ...pickup, pincode: "201302" }, deliveryPerson: pickupPerson,
-    score: 0, singleAttemptId: "", setSingleAttemptId: noop, shipmentDetails: { weight: "20", value: "1000", description: "Fixture", pieces: "1" },
+    singleAttemptId: "", setSingleAttemptId: noop, shipmentDetails: { weight: "20", value: "1000", description: "Fixture", pieces: "1" },
     dc: { value: "0" }, boxDimensions: [{ length: "1", width: "1", height: "1", boxCount: "1" }],
     invoiceNumber: "INV001", orderId: "ORD001", preparedInvoices: [prepared], invoices: [{ name: "fixture.pdf" }], invoiceFileKey: () => prepared.key,
     paymentMode: "Prepaid", reviewQuote: { quote_id: "fixture-quote" }, appointmentDelivery: false,
@@ -142,4 +152,17 @@ test("a status refresh on the same review corrects a provider verification compl
   latest = active;
   await current.confirm();
   assert.deepEqual(current.calls.map(call => call.path), ["/v1/warehouses/test-warehouse", "/v1/warehouses/test-warehouse", "/v1/shipments"]);
+});
+
+test("actual Confirm compares the same legacy pickup projection without rewriting the posted origin", async () => {
+  const legacy = {
+    ...active, address: ", 9876501234, 12 Fixture Lane", city: null, state: null,
+    pincode: null, contact_name: null, name: "Fixture Contact · Noida · Uttar Pradesh · 201301",
+  };
+  const current = fixture(async () => ({ data: legacy }));
+  await current.confirm();
+  assert.deepEqual(current.calls.map(call => call.path), ["/v1/warehouses/test-warehouse", "/v1/shipments"]);
+  const posted = JSON.parse(current.calls[1].init.body);
+  assert.deepEqual(posted.origin_address, { ...pickup, name: pickupPerson.name, phone: pickupPerson.phone });
+  assert.deepEqual(current.selection, []);
 });

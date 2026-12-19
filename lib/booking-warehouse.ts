@@ -28,16 +28,19 @@ export function hasVerifiedDelhiveryWarehouse(row: WarehouseRow) {
     && Boolean(text(row.provider_reference) && text(row.provider_name));
 }
 
-export function pickupWarehouseBlock(row: WarehouseRow | null, accountId: string, origin: PickupOrigin) {
-  if (!row) return "missing";
+export function pickupWarehouseBlock(row: WarehouseRow | null, accountId: string, origin: PickupOrigin, refreshedOrigin: PickupOrigin | null) {
+  if (!row || !refreshedOrigin) return "missing";
   if (accountId && text(row.provider_account_id) && text(row.provider_account_id) !== accountId) return "account";
   if (!hasVerifiedDelhiveryWarehouse(row)) return "unverified";
-  if (comparable(row.address) !== comparable(origin.line)
-    || comparable(row.city) !== comparable(origin.city)
-    || comparable(row.state) !== comparable(origin.state)
-    || comparable(row.pincode) !== comparable(origin.pincode)
-    || comparable(row.contact_name) !== comparable(origin.name)
-    || phone(row.contact) !== phone(origin.phone)) return "changed";
+  // Compare the same projection used to display the saved warehouse. Older
+  // rows may carry a phone prefix or city/state in a stored label. Carrier
+  // identities and account binding above still come from the exact raw row.
+  if (comparable(refreshedOrigin.line) !== comparable(origin.line)
+    || comparable(refreshedOrigin.city) !== comparable(origin.city)
+    || comparable(refreshedOrigin.state) !== comparable(origin.state)
+    || comparable(refreshedOrigin.pincode) !== comparable(origin.pincode)
+    || comparable(refreshedOrigin.name) !== comparable(origin.name)
+    || phone(refreshedOrigin.phone) !== phone(origin.phone)) return "changed";
   return null;
 }
 
