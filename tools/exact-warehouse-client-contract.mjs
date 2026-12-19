@@ -20,7 +20,7 @@ if (!source.includes('selectedSavedConsigneeId')) throw new Error("Booking must 
 assert.match(source, /setPickupWarehouseSnapshot\(saved\)/, "pin the selected pickup warehouse when searches change");
 assert.match(source, /setDeliveryWarehouseSnapshot\(saved\)/, "pin the selected delivery warehouse when searches change");
 assert.match(source, /if \(!byId\.has\(warehouse\.id\)\) byId\.set\(warehouse\.id, warehouse\)/, "retain selections by ID without overwriting refreshed records");
-assert.match(source, /selectedSavedPickupId \? warehouseOptions\.find/, "verification reads the retained warehouse");
+assert.match(source, /readExactWarehouse\(pssApi, selectedSavedPickupId, controller\.signal\)/, "verification refreshes the exact retained warehouse ID");
 console.log("Client exact warehouse contract passed");
 
 

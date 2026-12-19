@@ -26,6 +26,7 @@ import { getPssErrorDetails, pssApi } from "@/lib/pss-api";
 import { createClient } from "@/lib/supabase/client";
 import { readActiveClientVerificationCache, readClientVerificationCache, writeClientVerificationCache, type ClientVerificationStatus } from "@/lib/client-verification-cache";
 import { canonicalDelhiveryB2BAccountName, isActiveDelhiveryB2BAccount } from "@/lib/client-pricing-data";
+import { distinctWarehouseIds, pickupWarehouseBlock, readExactWarehouse, warehouseManagementHref, type WarehouseRow } from "@/lib/booking-warehouse";
 import { PincodeLocationHint, usePincodeLocation } from "@/components/ui/pincodeLocation";
 
 type Address = { line: string; city: string; state: string; pincode: string; country: string };
@@ -83,25 +84,14 @@ const clientSavedAddressName = (value: unknown) => String(value ?? "Saved addres
   .replace(/\s+-\s+PSS-[A-Za-z0-9-]+/giu, "")
   .replace(/\s{2,}/g, " ")
   .trim() || "Saved address";
-const savedAddressRecord = (row: Record<string, string>): SavedPickup => {
+const savedAddressRecord = (row: WarehouseRow): SavedPickup => {
   const label = clientSavedAddressName(row.name ?? row.label);
   const parts = label.split(" · ").map((part) => part.trim()).filter(Boolean);
   const pick = (...values: unknown[]) => values.map((value) => String(value ?? "").trim()).find(Boolean) ?? "";
   return { id: String(row.id ?? ""), name: label, address: { line: cleanSavedAddressLine(row.address), city: pick(row.city, parts.length >= 4 ? parts[1] : ""), state: pick(row.state, parts.length >= 4 ? parts[2] : ""), pincode: pick(row.pincode, parts.length >= 4 ? parts[3] : ""), country: pick(row.country, "India") }, contact: { name: pick(row.contact_name, row.contactName, parts.length >= 4 ? parts[0] : ""), phone: pick(row.phone, row.contact), email: pick(row.email) }, provider: pick(row.provider).toLowerCase(), providerStatus: pick(row.provider_status).toLowerCase(), providerReference: pick(row.provider_reference), providerName: pick(row.provider_name) };
 };
-const savedAddressIdentity = (row: SavedPickup) => [row.name, row.address.line, row.address.city, row.address.state, row.address.pincode].map((value) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ")).join("|");
-const dedupeSavedAddresses = (rows: SavedPickup[]) => { const seen = new Set<string>(); return rows.filter((row) => { const key = savedAddressIdentity(row); if (seen.has(key)) return false; seen.add(key); return true; }); };
-// Booking addresses come from the client's warehouse records. The warehouse
-// endpoint is already scoped to the authenticated client's warehouse records.
-// The selected pickup warehouse is checked again by the Worker, which only
-// permits a Delhivery manifest after the warehouse has an explicit active
-// provider status and provider identity.
-const delhiveryWarehouses = (rows: SavedPickup[]) => dedupeSavedAddresses(rows);
-const normalizeWarehouseMatch = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
-const warehouseMatchesForm = (warehouse: SavedPickup, address: Address, contact: Contact) =>
-  normalizeWarehouseMatch(warehouse.address.line) === normalizeWarehouseMatch(address.line)
-  && normalizeWarehouseMatch(warehouse.address.pincode) === normalizeWarehouseMatch(address.pincode)
-  && normalizeWarehouseMatch(warehouse.contact.phone) === normalizeWarehouseMatch(contact.phone);
+// Preserve separate provider facilities and retained selections by stable ID.
+const delhiveryWarehouses = (rows: SavedPickup[]) => distinctWarehouseIds(rows);
 const field = "h-10 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground outline-none transition placeholder:text-muted-foreground/70 focus:border-primary focus:ring-4 focus:ring-primary/10";
 const fileAsBase64 = async (file: File) => {
   try {
@@ -283,7 +273,7 @@ function PartyFieldsCompact({ title, tone, address, setAddress, person, setPerso
   const phoneInvalid = person.phone.length > 0 && !validPhone(person.phone);
   const prefix = title.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   const labelClass = "mb-1 block text-[10px] font-semibold uppercase tracking-wide text-muted-foreground";
-  return <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-xs"><div className="flex items-center justify-between gap-3"><div className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-lg ${tone}`}><UserRound className="h-3.5 w-3.5" /></span><h2 className="text-sm font-semibold">{title}</h2></div>{warehouses && onSelectWarehouse && <Dropdown label="Select warehouse" value={selectedWarehouseId ?? ""} options={warehouses.map((warehouse) => ({ value: warehouse.id, label: clientSavedAddressName(warehouse.name) }))} onChange={onSelectWarehouse} searchable onSearchChange={onSearchWarehouse} searchLoading={warehouseSearchLoading} onLoadMore={onLoadMoreWarehouses} hasMore={warehousesHaveMore} loadingMore={warehousesLoadingMore} searchPlaceholder="Search warehouse, city, or PIN…" className="w-52" />}</div><div><label htmlFor={`${prefix}-name`} className={labelClass}>{title} name</label><input id={`${prefix}-name`} required className={field} placeholder={`${title} name`} value={person.name} onChange={(event) => update(setPerson, "name", event.target.value)} /></div><div className="grid grid-cols-2 gap-2"><div><label htmlFor={`${prefix}-phone`} className={labelClass}>Phone</label><input id={`${prefix}-phone`} required type="tel" inputMode="numeric" maxLength={10} aria-invalid={phoneInvalid} className={`${field} ${phoneInvalid ? "border-destructive focus:border-destructive focus:ring-destructive/10" : ""}`} placeholder="10-digit mobile number" value={person.phone} onChange={(event) => update(setPerson, "phone", normalizePhone(event.target.value))} onBlur={(event) => update(setPerson, "phone", normalizePhone(event.target.value))} />{phoneInvalid && <p className="mt-1 text-[11px] text-destructive">Use a valid 10-digit mobile number.</p>}</div><div><label htmlFor={`${prefix}-email`} className={labelClass}>Email (optional)</label><input id={`${prefix}-email`} type="email" className={field} placeholder="Email address" value={person.email} onChange={(event) => update(setPerson, "email", event.target.value.trim())} /></div></div><div><label htmlFor={`${prefix}-address`} className={labelClass}>Address</label><input id={`${prefix}-address`} required className={field} placeholder="Full pickup/delivery address" value={address.line} onChange={(event) => update(setAddress, "line", event.target.value)} onPaste={onAddressPaste} /></div><div className="grid grid-cols-2 gap-2"><div><label htmlFor={`${prefix}-city`} className={labelClass}>City</label><input id={`${prefix}-city`} required className={field} placeholder="City" value={address.city} onChange={(event) => update(setAddress, "city", event.target.value)} /></div><div><label htmlFor={`${prefix}-state`} className={labelClass}>State</label><input id={`${prefix}-state`} required className={field} placeholder="State" value={address.state} onChange={(event) => update(setAddress, "state", event.target.value)} /></div></div><div className="grid grid-cols-2 gap-2"><div><label htmlFor={`${prefix}-pincode`} className={labelClass}>PIN code</label><input id={`${prefix}-pincode`} required inputMode="numeric" maxLength={6} className={field} placeholder="6-digit PIN code" value={address.pincode} onChange={(event) => onPincodeChange(event.target.value)} />{pinStatus.state === "loading" && <p className="mt-1 text-[11px] text-muted-foreground">Finding city and state…</p>}{pinStatus.state === "success" && <p className="mt-1 text-[11px] text-emerald-600">{pinStatus.message}</p>}{pinStatus.state === "error" && <p className="mt-1 text-[11px] text-destructive">{pinStatus.message}</p>}</div><div><label htmlFor={`${prefix}-country`} className={labelClass}>Country</label><input id={`${prefix}-country`} required className={field} placeholder="Country" value={address.country} onChange={(event) => update(setAddress, "country", event.target.value)} /></div></div></section>;
+  return <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-xs"><div className="flex items-center justify-between gap-3"><div className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-lg ${tone}`}><UserRound className="h-3.5 w-3.5" /></span><h2 className="text-sm font-semibold">{title}</h2></div>{warehouses && onSelectWarehouse && <Dropdown label="Select warehouse" value={selectedWarehouseId ?? ""} options={warehouses.map((warehouse) => ({ value: warehouse.id, label: [clientSavedAddressName(warehouse.name), warehouse.providerName, warehouse.providerStatus === "active" && warehouse.providerReference && warehouse.providerName ? "Ready" : "Needs verification"].filter(Boolean).join(" · ") }))} onChange={onSelectWarehouse} searchable onSearchChange={onSearchWarehouse} searchLoading={warehouseSearchLoading} onLoadMore={onLoadMoreWarehouses} hasMore={warehousesHaveMore} loadingMore={warehousesLoadingMore} searchPlaceholder="Search warehouse, city, or PIN…" className="w-52" />}</div><div><label htmlFor={`${prefix}-name`} className={labelClass}>{title} name</label><input id={`${prefix}-name`} required className={field} placeholder={`${title} name`} value={person.name} onChange={(event) => update(setPerson, "name", event.target.value)} /></div><div className="grid grid-cols-2 gap-2"><div><label htmlFor={`${prefix}-phone`} className={labelClass}>Phone</label><input id={`${prefix}-phone`} required type="tel" inputMode="numeric" maxLength={10} aria-invalid={phoneInvalid} className={`${field} ${phoneInvalid ? "border-destructive focus:border-destructive focus:ring-destructive/10" : ""}`} placeholder="10-digit mobile number" value={person.phone} onChange={(event) => update(setPerson, "phone", normalizePhone(event.target.value))} onBlur={(event) => update(setPerson, "phone", normalizePhone(event.target.value))} />{phoneInvalid && <p className="mt-1 text-[11px] text-destructive">Use a valid 10-digit mobile number.</p>}</div><div><label htmlFor={`${prefix}-email`} className={labelClass}>Email (optional)</label><input id={`${prefix}-email`} type="email" className={field} placeholder="Email address" value={person.email} onChange={(event) => update(setPerson, "email", event.target.value.trim())} /></div></div><div><label htmlFor={`${prefix}-address`} className={labelClass}>Address</label><input id={`${prefix}-address`} required className={field} placeholder="Full pickup/delivery address" value={address.line} onChange={(event) => update(setAddress, "line", event.target.value)} onPaste={onAddressPaste} /></div><div className="grid grid-cols-2 gap-2"><div><label htmlFor={`${prefix}-city`} className={labelClass}>City</label><input id={`${prefix}-city`} required className={field} placeholder="City" value={address.city} onChange={(event) => update(setAddress, "city", event.target.value)} /></div><div><label htmlFor={`${prefix}-state`} className={labelClass}>State</label><input id={`${prefix}-state`} required className={field} placeholder="State" value={address.state} onChange={(event) => update(setAddress, "state", event.target.value)} /></div></div><div className="grid grid-cols-2 gap-2"><div><label htmlFor={`${prefix}-pincode`} className={labelClass}>PIN code</label><input id={`${prefix}-pincode`} required inputMode="numeric" maxLength={6} className={field} placeholder="6-digit PIN code" value={address.pincode} onChange={(event) => onPincodeChange(event.target.value)} />{pinStatus.state === "loading" && <p className="mt-1 text-[11px] text-muted-foreground">Finding city and state…</p>}{pinStatus.state === "success" && <p className="mt-1 text-[11px] text-emerald-600">{pinStatus.message}</p>}{pinStatus.state === "error" && <p className="mt-1 text-[11px] text-destructive">{pinStatus.message}</p>}</div><div><label htmlFor={`${prefix}-country`} className={labelClass}>Country</label><input id={`${prefix}-country`} required className={field} placeholder="Country" value={address.country} onChange={(event) => update(setAddress, "country", event.target.value)} /></div></div></section>;
 }
 
 function BulkPincodeField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
@@ -317,6 +307,7 @@ export default function ShipmentBooking() {
   // The rendered booking form never reads or writes this state; consignee data
   // is entered directly while the consignor comes exclusively from warehouses.
   const [selectedSavedConsigneeId, setSelectedSavedConsigneeId] = useState("");
+  const pickupSelectionChanged = useRef(false);
   const [pickupWarehouseSnapshot, setPickupWarehouseSnapshot] = useState<SavedPickup | null>(null);
   const [deliveryWarehouseSnapshot, setDeliveryWarehouseSnapshot] = useState<SavedPickup | null>(null);
   const warehouseOptions = useMemo(() => {
@@ -342,12 +333,10 @@ export default function ShipmentBooking() {
   const [singleAttemptId, setSingleAttemptId] = useState("");
   const [singleSubmitting, setSingleSubmitting] = useState(false);
   const [singleProviderPending, setSingleProviderPending] = useState(false);
-  const [bookingPhase, setBookingPhase] = useState<"idle" | "validating" | "saving_documents" | "submitting">("idle");
-  const [, setProviderReadiness] = useState<"idle" | "checking" | "ready" | "error">("idle");
-  const [providerReadinessError, setProviderReadinessError] = useState("");
-  const [, setProviderReadinessRetry] = useState(0);
-  const providerReadinessFingerprint = useRef("");
-  const providerReadinessRequest = useRef(0);
+  const [bookingPhase, setBookingPhase] = useState<"idle" | "checking_warehouse" | "validating" | "saving_documents" | "submitting">("idle");
+  const [warehouseCheckNotice, setWarehouseCheckNotice] = useState("");
+  const warehouseCheckInFlight = useRef<AbortController | null>(null);
+  const singleSubmitInFlight = useRef(false);
   const [providerHealth, setProviderHealth] = useState<Record<string, { health?: string; last_error_code?: string | null }>>({});
   const [courierCapabilities, setCourierCapabilities] = useState<Record<string, { available_for_client?: boolean; booking_enabled?: boolean; tracking_enabled?: boolean; label_enabled?: boolean; rate_enabled?: boolean; display_name?: string }>>({});
   const [accountPolicies, setAccountPolicies] = useState<Array<{ id: string; provider: string; account_name: string; enabled?: boolean; confidence_score?: number; priority?: number }>>([]);
@@ -394,6 +383,7 @@ export default function ShipmentBooking() {
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => () => {
+    warehouseCheckInFlight.current?.abort();
     pinAbortRef.current.pickup?.abort();
     pinAbortRef.current.delivery?.abort();
     if (savedAddressSearchTimer.current) window.clearTimeout(savedAddressSearchTimer.current);
@@ -433,6 +423,27 @@ export default function ShipmentBooking() {
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [loadWarehouses]);
 
+  useEffect(() => {
+    const requestedId = new URLSearchParams(window.location.search).get("pickup_location_id");
+    if (!requestedId) return;
+    const controller = new AbortController();
+    void readExactWarehouse(pssApi, requestedId, controller.signal).then((row) => {
+      if (controller.signal.aborted) return;
+      if (!row) { setNotice("This pickup warehouse is no longer available."); return; }
+      const saved = savedAddressRecord(row);
+      // A late deep-link read must not overwrite an address the user chose.
+      if (pickupSelectionChanged.current) return;
+      setPickupWarehouseSnapshot(saved);
+      setSelectedSavedPickupId(saved.id);
+      setSavedName(saved.name);
+      setPickup(saved.address);
+      setPickupPerson(saved.contact);
+    }).catch(() => {
+      if (!controller.signal.aborted && !pickupSelectionChanged.current) setNotice("The selected pickup warehouse could not be loaded. Select one from Warehouses.");
+    });
+    return () => controller.abort();
+  }, []);
+
   const searchSavedAddresses = useCallback((query: string) => {
     const normalized = query.trim();
     const sequence = ++savedAddressSearchSequence.current;
@@ -442,7 +453,7 @@ export default function ShipmentBooking() {
       void pssApi<{ data: Array<Record<string, string>>; pagination?: { has_more?: boolean } }>(`/v1/warehouses?limit=50&offset=0&search=${encodeURIComponent(normalized)}`, { cache: "no-store" }).then((result) => {
         if (sequence !== savedAddressSearchSequence.current) return;
         const rows = result.data ?? [];
-        const mapped = dedupeSavedAddresses(rows.map(savedAddressRecord));
+        const mapped = rows.map(savedAddressRecord);
         savedAddressPaging.current = { query: normalized, offset: rows.length };
         setSavedAddressHasMore(result.pagination?.has_more === true);
         setSavedPickups(delhiveryWarehouses(mapped));
@@ -504,9 +515,8 @@ export default function ShipmentBooking() {
     return () => { cancelled = true; };
   }, []);
 
-  // A saved warehouse ID must never remain attached to independently edited
-  // consignor fields. Clearing the ID routes the edited address through the
-  // existing unsaved-address registration path without changing that path.
+  // A reviewed warehouse ID must not remain attached to independently edited
+  // consignor fields. The user must explicitly select a warehouse again.
   useEffect(() => {
     if (!selectedSavedPickupId) return;
     const saved = warehouseOptions.find((item) => item.id === selectedSavedPickupId);
@@ -579,7 +589,7 @@ export default function ShipmentBooking() {
       }, 0);
       return () => window.clearTimeout(resetTimer);
     }
-    const courier = couriers.find((item) => item.id === selectedCourier) || couriers[0];
+    const courier = couriers.find((item) => item.id === selectedCourier);
     if (!courier) {
       const resetTimer = window.setTimeout(() => {
         setReviewQuote(null);
@@ -747,7 +757,7 @@ export default function ShipmentBooking() {
   // Destination locations are warehouses too. The old separate-consignee
   // /v1/addresses implementation is intentionally disabled so a booking can
   // never save a destination record that the warehouse picker cannot read.
-  const reuseSavedPickup = (id: string) => { const saved = warehouseOptions.find((item) => item.id === id); if (!saved) return; setPickupWarehouseSnapshot(saved); setSelectedSavedPickupId(id); setSavedName(saved.name); setPickup(saved.address); setPickupPerson(saved.contact); setPickupPinStatus({ state: "idle", message: "" }); if (saved.address.pincode && (!saved.address.city || !saved.address.state)) void lookupPincode("pickup", saved.address.pincode); setBookingNotice(""); setBookingDiagnostic(null); };
+  const reuseSavedPickup = (id: string) => { pickupSelectionChanged.current = true; const saved = warehouseOptions.find((item) => item.id === id); if (!saved) return; setPickupWarehouseSnapshot(saved); setSelectedSavedPickupId(id); setSavedName(saved.name); setPickup(saved.address); setPickupPerson(saved.contact); setPickupPinStatus({ state: "idle", message: "" }); if (saved.address.pincode && (!saved.address.city || !saved.address.state)) void lookupPincode("pickup", saved.address.pincode); setBookingNotice(""); setBookingDiagnostic(null); };
   const reuseSavedConsignee = (id: string) => { const saved = warehouseOptions.find((item) => item.id === id); if (!saved) return; setDeliveryWarehouseSnapshot(saved); setSelectedSavedConsigneeId(id); setDelivery(saved.address); setDeliveryPerson(saved.contact); setDeliveryPinStatus({ state: "idle", message: "" }); };
   const confirmDelete = () => {
     if (pendingDelete === "consignor" && selectedSavedPickupId) { void pssApi(`/v1/warehouses/${selectedSavedPickupId}`, { method: "DELETE", headers: { "Idempotency-Key": crypto.randomUUID() } }).then(() => { setSavedPickups((current) => current.filter((saved) => saved.id !== selectedSavedPickupId)); setSelectedSavedPickupId(""); setSavedName(""); setIsRenamingSaved(false); setToast({ message: "Saved consignor address deleted", tone: "success" }); }).catch((error) => { const details = getPssErrorDetails(error, "The saved consignor address could not be deleted."); setToast({ message: `Saved consignor address could not be deleted: ${details.message}`, tone: "error" }); }); }
@@ -804,13 +814,7 @@ export default function ShipmentBooking() {
       setNotice(kycStatus ? "Complete client verification before booking a shipment." : "Checking client verification. Please wait before continuing.");
       return;
     }
-    const matchingPickup = warehouseOptions.find((warehouse) => warehouseMatchesForm(warehouse, pickup, pickupPerson));
-    const matchedPickupId = selectedSavedPickupId || matchingPickup?.id || "";
-    const matchingConsignee = warehouseOptions.find((warehouse) => warehouseMatchesForm(warehouse, delivery, deliveryPerson));
-    const matchedConsigneeId = selectedSavedConsigneeId || matchingConsignee?.id || "";
-    if (matchingPickup && matchedPickupId !== selectedSavedPickupId) { setPickupWarehouseSnapshot(matchingPickup); setSelectedSavedPickupId(matchedPickupId); }
-    if (matchingConsignee && matchedConsigneeId !== selectedSavedConsigneeId) { setDeliveryWarehouseSnapshot(matchingConsignee); setSelectedSavedConsigneeId(matchedConsigneeId); }
-    if (!matchedPickupId || !matchedConsigneeId) {
+    if (!selectedSavedPickupId || !selectedSavedConsigneeId) {
       setNotice(savedPickups.length
         ? "Select both the pickup and delivery warehouses before continuing."
         : "No Delhivery warehouses are available. Add the addresses in Warehouses before booking.");
@@ -866,6 +870,7 @@ export default function ShipmentBooking() {
     }
     setNotice("");
     setBookingNotice("");
+    setWarehouseCheckNotice("");
     setBookingDiagnostic(null);
     setShowReview(true);
   };
@@ -910,26 +915,78 @@ export default function ShipmentBooking() {
   };
 
   const confirmSingle = async () => {
-    if (singleSubmitting || !selectedCourier) return;
+    if (singleSubmitInFlight.current || singleSubmitting || !selectedCourier) return;
     if (kycStatus?.approved !== true) {
       setBookingNotice(kycStatus ? "Complete client verification before booking a shipment." : "Client verification is still loading. Please wait before booking.");
       return;
     }
     const courier = couriers.find((item) => item.id === selectedCourier) || couriers[0];
     if (!courier) {
-      setBookingNotice("No active Delhivery B2B account is assigned to this client.");
+      setBookingNotice("That courier is no longer available. Select an available courier and review its price.");
       return;
     }
     if (courier.provider.toLowerCase().includes("delhivery") && (!selectedSavedPickupId || !selectedSavedConsigneeId)) {
       setBookingNotice("Select both pickup and delivery warehouses before booking. Booking addresses must come from Warehouses.");
       return;
     }
-    const selectedPickupWarehouse = selectedSavedPickupId ? warehouseOptions.find((item) => item.id === selectedSavedPickupId) : undefined;
-    if (courier.provider.toLowerCase().includes("delhivery") && (!selectedPickupWarehouse || selectedPickupWarehouse.providerStatus !== "active" || !selectedPickupWarehouse.providerReference || !selectedPickupWarehouse.providerName)) {
-      setBookingNotice("This pickup warehouse is not verified with Delhivery yet. Open Warehouses, verify it, and try booking again.");
-      return;
-    }
+    setWarehouseCheckNotice("");
+    setBookingNotice("");
+    setBookingDiagnostic(null);
+    singleSubmitInFlight.current = true;
     setSingleSubmitting(true);
+
+    if (courier.provider.toLowerCase().includes("delhivery")) {
+      const controller = new AbortController();
+      warehouseCheckInFlight.current = controller;
+      setBookingPhase("checking_warehouse");
+      let verified = false;
+      try {
+        const latest = await readExactWarehouse(pssApi, selectedSavedPickupId, controller.signal);
+        if (controller.signal.aborted) return;
+        const blocker = pickupWarehouseBlock(latest, courier.accountId || courier.id, { ...pickup, name: pickupPerson.name, phone: pickupPerson.phone });
+        if (blocker) {
+          if (blocker === "changed") {
+            setSelectedSavedPickupId("");
+            setPickupWarehouseSnapshot(null);
+          }
+          const notice = {
+            missing: "The selected pickup warehouse is no longer available. Edit the shipment and select it again.",
+            account: "This pickup warehouse belongs to a different Delhivery account. Select a compatible courier or edit the shipment and choose the matching warehouse.",
+            unverified: "Delhivery has not verified this pickup warehouse. Open the selected warehouse in a new tab, verify it, then return and confirm again.",
+            changed: "The pickup warehouse address or contact changed since review. Edit the shipment, reselect the warehouse, and review the quote again.",
+          }[blocker];
+          // Keep the directory selection current without changing the reviewed address.
+          if (latest) {
+            const refreshed = savedAddressRecord(latest);
+            setSavedPickups((current) => current.map((warehouse) => warehouse.id === refreshed.id ? refreshed : warehouse));
+            if (blocker !== "changed") setPickupWarehouseSnapshot(refreshed);
+          }
+          setWarehouseCheckNotice(notice);
+          return;
+        }
+        verified = true;
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        const status = (error as { status?: number } | null)?.status;
+        const details = getPssErrorDetails(error);
+        setWarehouseCheckNotice(status === 404
+          ? "The pickup warehouse could not be found. Confirm the warehouse is still available or contact support with the reference below."
+          : status === 401 || status === 403
+            ? details.message
+            : "Could not check the current pickup warehouse status. Try confirming again. No booking was submitted by this check.");
+        setBookingDiagnostic({ technicalMessage: details.technicalMessage, requestId: details.requestId });
+        return;
+      } finally {
+        warehouseCheckInFlight.current = null;
+        if (!verified) {
+          singleSubmitInFlight.current = false;
+          if (!controller.signal.aborted) {
+            setSingleSubmitting(false);
+            setBookingPhase("idle");
+          }
+        }
+      }
+    }
     const idempotencyKey = singleAttemptId || `shipment-${courier.accountId || courier.id}-${selectedSavedPickupId || "warehouse"}-${crypto.randomUUID()}`;
     setSingleAttemptId(idempotencyKey);
     const declaredWeight = Number(shipmentDetails.weight) || 1;
@@ -948,18 +1005,21 @@ export default function ShipmentBooking() {
     const resolvedOrderId = orderId.trim() || documentReference;
     if (!resolvedOrderId) {
       setSingleAttemptId("");
+      singleSubmitInFlight.current = false;
       setSingleSubmitting(false);
       setBookingNotice("Enter an Order ID or invoice number before booking.");
       return;
     }
     if (!documentReference) {
       setSingleAttemptId("");
+      singleSubmitInFlight.current = false;
       setSingleSubmitting(false);
       setBookingNotice("An invoice number is required before booking this shipment.");
       return;
     }
     if (documentReference.length > 25) {
       setSingleAttemptId("");
+      singleSubmitInFlight.current = false;
       setSingleSubmitting(false);
       setBookingNotice("Delhivery invoice numbers must be 25 characters or fewer.");
       return;
@@ -974,6 +1034,7 @@ export default function ShipmentBooking() {
       });
     } catch (error) {
       setSingleAttemptId("");
+      singleSubmitInFlight.current = false;
       setSingleSubmitting(false);
       setBookingNotice(`Invoice processing failed: ${getPssErrorDetails(error, "The invoice could not be read. Please upload it again.").message}`);
       return;
@@ -1121,6 +1182,7 @@ export default function ShipmentBooking() {
         setSingleAttemptId("");
       }
     } finally {
+      singleSubmitInFlight.current = false;
       setSingleSubmitting(false);
     }
   };
@@ -1201,7 +1263,7 @@ export default function ShipmentBooking() {
       setBulkSubmitting(false);
     }
   };
-  const resetBooking = () => { setAppointmentDelivery(false); setDeliveryService(""); setPickup(emptyAddress); setDelivery(emptyAddress); setPickupPerson(emptyContact); setDeliveryPerson(emptyContact); setSelectedSavedPickupId(""); setSelectedSavedConsigneeId(""); setSavedName(""); setSavedConsigneeName(""); setShipmentDetails({ description: "", weight: "", pieces: "", value: "" }); setInvoices([]); setPreparedInvoices([]); setInvoiceNumber(""); setOrderId(""); setBoxDimensions([{ length: "", width: "", height: "", boxCount: "" }]); setEwayBill(null); setPaymentMode("Prepaid"); setRiskType("owner"); setCodAmount(""); setSelectedCourier(null); setSingleAttemptId(""); setSingleSubmitting(false); setBookingPhase("idle"); setShowReview(false); setSingleCompleted(false); setSingleProviderPending(false); setProviderReadiness("idle"); setProviderReadinessError(""); providerReadinessFingerprint.current = ""; providerReadinessRequest.current += 1; setBookingAmount(null); setReviewQuote(null); setReviewQuoteError(""); setBookingNotice(""); setBookingDiagnostic(null); setNotice(""); setInvoicePromptOpen(false); };
+  const resetBooking = () => { pickupSelectionChanged.current = true; setAppointmentDelivery(false); setDeliveryService(""); setPickup(emptyAddress); setDelivery(emptyAddress); setPickupPerson(emptyContact); setDeliveryPerson(emptyContact); setSelectedSavedPickupId(""); setSelectedSavedConsigneeId(""); setSavedName(""); setSavedConsigneeName(""); setShipmentDetails({ description: "", weight: "", pieces: "", value: "" }); setInvoices([]); setPreparedInvoices([]); setInvoiceNumber(""); setOrderId(""); setBoxDimensions([{ length: "", width: "", height: "", boxCount: "" }]); setEwayBill(null); setPaymentMode("Prepaid"); setRiskType("owner"); setCodAmount(""); setSelectedCourier(null); setSingleAttemptId(""); setSingleSubmitting(false); setBookingPhase("idle"); setShowReview(false); setSingleCompleted(false); setSingleProviderPending(false); setWarehouseCheckNotice(""); setBookingAmount(null); setReviewQuote(null); setReviewQuoteError(""); setBookingNotice(""); setBookingDiagnostic(null); setNotice(""); setInvoicePromptOpen(false); };
   const addInvoiceFiles = async (files: File[]) => {
     const invalid = files.find((file) => !isAllowedDocument(file));
     if (invalid) { setNotice(`${invalid.name} must be a PDF, JPG, or PNG up to 10 MB`); return; }
@@ -1272,7 +1334,7 @@ export default function ShipmentBooking() {
       <div className="w-full space-y-6 pb-10">
       {kycStatus && !kycStatus.approved && <div role="alert" className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm"><div><p className="font-semibold text-amber-900 dark:text-amber-100">Client verification is required before booking</p><p className="mt-1 text-xs text-amber-800 dark:text-amber-200">Complete the missing verification items in Profile &amp; Account, then return here to submit shipments.</p>{kycStatus.missing_fields.length > 0 && <p className="mt-1 text-xs text-amber-800 dark:text-amber-200">Missing: {kycStatus.missing_fields.join(", ")}</p>}</div><a href="/dashboard/profileAccountManagement" className="rounded-lg border border-amber-500/40 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-500/10 dark:text-amber-100">Open verification</a></div>}
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-          <div><button type="button" onClick={() => setShowReview(false)} className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" /> Edit shipment</button><h1 className="text-2xl font-semibold tracking-tight">Confirm Delhivery B2B service</h1><p className="mt-1 text-sm text-muted-foreground">Your assigned PSS rate card will be applied at booking. Courier rates are never shown.</p></div>
+          <div><button type="button" onClick={() => setShowReview(false)} disabled={singleSubmitting} className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" /> Edit shipment</button><h1 className="text-2xl font-semibold tracking-tight">Confirm Delhivery B2B service</h1><p className="mt-1 text-sm text-muted-foreground">Your assigned PSS rate card will be applied at booking. Courier rates are never shown.</p></div>
           <div className="flex items-center gap-2 text-xs text-muted-foreground"><ShieldCheck className="h-4 w-4 text-emerald-500" /> Production courier availability</div>
         </div>
 
@@ -1284,14 +1346,14 @@ export default function ShipmentBooking() {
             const degraded = courier.health === "degraded";
             const checking = courier.health === "pending";
             const courierQuote = courierQuotes[courier.id];
-            return <button type="button" key={courier.id} onClick={() => setSelectedCourier(courier.id)} className={`group rounded-xl border bg-card p-4 text-left shadow-xs transition hover:-translate-y-0.5 hover:border-primary/50 hover:shadow-md ${isSelected ? "border-primary ring-4 ring-primary/10" : "border-border"}`}><div className="flex items-start justify-between gap-4"><div className="flex items-center gap-3"><span className={`flex h-10 w-10 items-center justify-center rounded-xl text-xs font-bold ${courier.accent}`}>{courier.name.slice(0, 2).toUpperCase()}</span><span><span className="block text-sm font-semibold text-foreground">{courier.name}</span><span className="mt-0.5 block text-xs text-muted-foreground">{courier.service}</span>{courier.accountName && <span className="mt-1 block text-[11px] text-muted-foreground">Account: {courier.accountName}</span>}{degraded && <span className="mt-1 block text-[11px] font-semibold text-amber-700 dark:text-amber-300">Degraded{courier.lastError ? ` · ${courier.lastError}` : ""}</span>}{checking && <span className="mt-1 block text-[11px] font-semibold text-sky-700 dark:text-sky-300">Provider check in progress</span>}{courierQuoteErrors[courier.id] && <span className="mt-1 block text-[11px] font-semibold text-destructive">{courierQuoteErrors[courier.id]}</span>}</span></div><div className="text-right"><span className="block text-lg font-semibold tracking-tight text-foreground">{courierQuote ? `₹${courierQuote.total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : courierQuoteErrors[courier.id] ? "Rate unavailable" : "Calculating…"}</span>{courier.accountName && <span className="mt-1 block text-[11px] font-semibold text-emerald-600">Confidence {courier.confidence.toFixed(0)}%</span>}</div></div><div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3 text-xs"><span className="text-muted-foreground">Estimated delivery <span className="font-medium text-foreground">{courier.eta || "Awaiting provider estimate"}</span></span><span className="font-semibold text-primary">{isSelected ? "Selected" : "Select courier"} <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></span></div></button>;
+            return <button type="button" key={courier.id} disabled={singleSubmitting} onClick={() => { setSelectedCourier(courier.id); setWarehouseCheckNotice(""); }} className={`group rounded-xl border bg-card p-4 text-left shadow-xs transition hover:-translate-y-0.5 hover:border-primary/50 hover:shadow-md ${isSelected ? "border-primary ring-4 ring-primary/10" : "border-border"}`}><div className="flex items-start justify-between gap-4"><div className="flex items-center gap-3"><span className={`flex h-10 w-10 items-center justify-center rounded-xl text-xs font-bold ${courier.accent}`}>{courier.name.slice(0, 2).toUpperCase()}</span><span><span className="block text-sm font-semibold text-foreground">{courier.name}</span><span className="mt-0.5 block text-xs text-muted-foreground">{courier.service}</span>{courier.accountName && <span className="mt-1 block text-[11px] text-muted-foreground">Account: {courier.accountName}</span>}{degraded && <span className="mt-1 block text-[11px] font-semibold text-amber-700 dark:text-amber-300">Degraded{courier.lastError ? ` · ${courier.lastError}` : ""}</span>}{checking && <span className="mt-1 block text-[11px] font-semibold text-sky-700 dark:text-sky-300">Provider check in progress</span>}{courierQuoteErrors[courier.id] && <span className="mt-1 block text-[11px] font-semibold text-destructive">{courierQuoteErrors[courier.id]}</span>}</span></div><div className="text-right"><span className="block text-lg font-semibold tracking-tight text-foreground">{courierQuote ? `₹${courierQuote.total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : courierQuoteErrors[courier.id] ? "Rate unavailable" : "Calculating…"}</span>{courier.accountName && <span className="mt-1 block text-[11px] font-semibold text-emerald-600">Confidence {courier.confidence.toFixed(0)}%</span>}</div></div><div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3 text-xs"><span className="text-muted-foreground">Estimated delivery <span className="font-medium text-foreground">{courier.eta || "Awaiting provider estimate"}</span></span><span className="font-semibold text-primary">{isSelected ? "Selected" : "Select courier"} <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></span></div></button>;
           })}
         </div>
         {Object.values(courierQuotes).some((quote) => quote.pricing_matrix_fallback) && <p role="status" className="rounded-lg border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-900">One or more courier quotes use the Standard B2B matrix because an account-specific rate matrix is not configured. The displayed amount is not a courier-specific rate.</p>}
-        <fieldset className="flex flex-wrap gap-3 rounded-xl border border-border p-3 text-xs"><legend>Delivery requirements</legend><label><input type="checkbox" checked={appointmentDelivery} onChange={e => setAppointmentDelivery(e.target.checked)} /> Appointment delivery</label><label>Delivery type <select className="rounded border border-input bg-background p-1" value={deliveryService} onChange={e => setDeliveryService(e.target.value)}><option value="">Normal</option><option value="csd_army">CSD / Army</option><option value="mall">Mall</option></select></label></fieldset>
-        <div className="rounded-xl border border-border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Risk responsibility</p><p className="mt-1 text-xs text-muted-foreground">Owner Risk: higher of ₹50 or 0.1%. Carrier Risk: higher of ₹80 or 0.3% of invoice value.</p></div><div className="flex gap-2"><button type="button" onClick={() => setRiskType("owner")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "owner" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Owner Risk · ₹50 min / 0.1%</button><button type="button" onClick={() => setRiskType("carrier")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "carrier" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Carrier Risk · ₹80 min / 0.3%</button></div></div></div>
+        <fieldset disabled={singleSubmitting} className="flex flex-wrap gap-3 rounded-xl border border-border p-3 text-xs"><legend>Delivery requirements</legend><label><input type="checkbox" checked={appointmentDelivery} onChange={e => setAppointmentDelivery(e.target.checked)} /> Appointment delivery</label><label>Delivery type <select className="rounded border border-input bg-background p-1" value={deliveryService} onChange={e => setDeliveryService(e.target.value)}><option value="">Normal</option><option value="csd_army">CSD / Army</option><option value="mall">Mall</option></select></label></fieldset>
+        <div className="rounded-xl border border-border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Risk responsibility</p><p className="mt-1 text-xs text-muted-foreground">Owner Risk: higher of ₹50 or 0.1%. Carrier Risk: higher of ₹80 or 0.3% of invoice value.</p></div><div className="flex gap-2"><button type="button" disabled={singleSubmitting} onClick={() => setRiskType("owner")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "owner" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Owner Risk · ₹50 min / 0.1%</button><button type="button" disabled={singleSubmitting} onClick={() => setRiskType("carrier")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${riskType === "carrier" ? "border-primary bg-primary/5 text-primary" : "border-input text-muted-foreground"}`}>Carrier Risk · ₹80 min / 0.3%</button></div></div></div>
         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">PSS booking amount</p><p className="mt-1 text-xs text-muted-foreground">This client-facing amount is charged only after Delhivery returns the LR/AWB. Courier cost is never displayed.</p></div>{reviewQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating…</span> : reviewQuote ? <span className="text-xl font-semibold">₹{reviewQuote.total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">{reviewQuoteError || "Unavailable"}</span>}</div>{reviewQuote && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2"><p className="text-xs text-muted-foreground">Chargeable weight <span className="font-semibold text-foreground">{reviewQuote.chargeableWeightKg} kg</span></p><p className="text-xs text-muted-foreground">Lane <span className="font-semibold text-foreground">{reviewQuote.lane}</span></p>{reviewQuote.lines.map((line) => <p key={line.code} className="text-xs text-muted-foreground">{line.label}{line.marker ?? ""} <span className="font-semibold text-foreground">₹{line.amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}</div>
-         {selectedCourier && <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><div className="space-y-1"><p className="text-xs text-muted-foreground">Pickup scheduling is handled separately after booking.</p>{false && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">Preparing the Delhivery pickup location before confirmation…</p>}{false && <div role="alert" className="flex flex-wrap items-center gap-2 text-xs font-medium text-destructive"><span>{providerReadinessError} Correct the pickup details or retry before confirming.</span><button type="button" onClick={() => { providerReadinessFingerprint.current = ""; setProviderReadinessError(""); setProviderReadiness("idle"); setProviderReadinessRetry((value) => value + 1); }} className="rounded-md border border-destructive/30 px-2 py-1 font-semibold hover:bg-destructive/10">Retry provider check</button></div>}{bookingPhase !== "idle" && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">{bookingPhase === "validating" ? "Validating booking and PSS pricing…" : bookingPhase === "saving_documents" ? "Saving invoice documents…" : bookingPhase === "submitting" ? "Submitting to Delhivery…" : ""}</p>}{bookingNotice && !singleCompleted && <div role="alert" className="text-xs font-medium text-destructive"><p>{bookingNotice}</p>{bookingDiagnostic && <details className="mt-1 font-normal text-muted-foreground"><summary className="cursor-pointer font-semibold">More information</summary><p className="mt-1 break-words">{bookingDiagnostic.requestId && /^[A-Za-z0-9_-]{1,128}$/.test(bookingDiagnostic.requestId) ? `Support reference: ${bookingDiagnostic.requestId}` : "If this continues, share the error and attempt time with PSS support."}</p></details>}</div>}</div><button type="button" onClick={() => void confirmSingle()} disabled={singleSubmitting || reviewQuoteLoading || !reviewQuote} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {singleSubmitting ? "Submitting booking…" : false ? "Preparing pickup location…" : "Confirm booking"}</button></div>}
+         {selectedCourier && <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><div className="space-y-1"><p className="text-xs text-muted-foreground">Pickup scheduling is handled separately after booking.</p>{bookingPhase !== "idle" && <p role="status" className="text-xs font-medium text-sky-700 dark:text-sky-300">{bookingPhase === "checking_warehouse" ? "Checking the current pickup warehouse status…" : bookingPhase === "validating" ? "Validating booking and PSS pricing…" : bookingPhase === "saving_documents" ? "Saving invoice documents…" : bookingPhase === "submitting" ? "Submitting to Delhivery…" : ""}</p>}{(bookingNotice || warehouseCheckNotice) && !singleCompleted && <div role="alert" className="text-xs font-medium text-destructive"><p>{warehouseCheckNotice || bookingNotice}</p>{warehouseCheckNotice && selectedSavedPickupId && <a href={warehouseManagementHref(selectedSavedPickupId)} target="_blank" rel="noopener" className="mt-1 inline-block underline">Open selected pickup warehouse (new tab)</a>}{bookingDiagnostic && <details className="mt-1 font-normal text-muted-foreground"><summary className="cursor-pointer font-semibold">More information</summary><p className="mt-1 break-words">{bookingDiagnostic.requestId && /^[A-Za-z0-9_-]{1,128}$/.test(bookingDiagnostic.requestId) ? `Support reference: ${bookingDiagnostic.requestId}` : "If this continues, share the error and attempt time with PSS support."}</p></details>}</div>}</div><button type="button" onClick={() => void confirmSingle()} disabled={singleSubmitting || !selectedSavedPickupId || reviewQuoteLoading || !reviewQuote} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bookingPhase === "checking_warehouse" ? "Checking warehouse…" : singleSubmitting ? "Submitting booking…" : "Confirm booking"}</button></div>}
 
 
       </div>
@@ -1306,7 +1368,7 @@ export default function ShipmentBooking() {
         <div className="flex flex-wrap items-center justify-end gap-2 sm:ml-auto"><div className="flex items-center gap-2 text-xs text-muted-foreground"><ShieldCheck className="h-4 w-4 text-emerald-500" /> Documentation is required</div><button type="button" onClick={() => setBulkOpen(true)} className="inline-flex h-9 items-center justify-center gap-2 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-sm hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> Bulk upload</button></div>
       </div>
 
-      <form onSubmit={submit} className="pss-booking-form space-y-4">
+      <form onSubmit={submit} onChangeCapture={() => { pickupSelectionChanged.current = true; }} onPasteCapture={() => { pickupSelectionChanged.current = true; }} className="pss-booking-form space-y-4">
         {kycStatus?.approved !== true && <div role="alert" className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm"><div><p className="font-semibold text-amber-900 dark:text-amber-100">{kycStatus ? "Client verification is required before booking" : "Checking client verification"}</p><p className="mt-1 text-xs text-amber-800 dark:text-amber-200">{kycStatus ? "Finish the required verification items in Profile & Account. Booking stays disabled until PSS approves them." : "Booking is temporarily unavailable while the verification status loads."}</p>{kycStatus?.missing_fields?.length ? <p className="mt-1 text-xs text-amber-800 dark:text-amber-200">Missing: {kycStatus.missing_fields.join(", ")}</p> : null}</div>{kycStatus && <a href="/dashboard/profileAccountManagement" className="rounded-lg border border-amber-500/40 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-500/10 dark:text-amber-100">Open verification</a>}</div>}
         {savedAddressesError && <div role="alert" className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"><div><p>Warehouses are unavailable right now. Booking is paused until a warehouse can be loaded.</p><p className="mt-1 text-[11px] opacity-80">{savedAddressesError}</p></div><button type="button" onClick={() => void loadWarehouses()} disabled={warehousesLoading} className="shrink-0 rounded-md border border-amber-500/40 px-2.5 py-1.5 font-semibold hover:bg-amber-500/10 disabled:opacity-50">{warehousesLoading ? "Retrying…" : "Retry warehouses"}</button></div>}
         {!warehousesLoading && !savedAddressesError && savedPickups.length === 0 && <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"><p className="font-semibold">No warehouse records are available</p><p className="mt-1">Add the pickup and delivery locations under Warehouses, then select them here. Delhivery verification status is shown on the warehouse record.</p></div>}
