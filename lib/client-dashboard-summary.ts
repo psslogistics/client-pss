@@ -25,3 +25,21 @@ export function normalizeDashboardSummary(input: unknown) {
     },
   };
 }
+
+
+// D1 CURRENT_TIMESTAMP is UTC, even when no zone suffix is included.
+export function dashboardRelativeTime(value: string, now = Date.now()) {
+  const trimmed = value.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)
+    ? trimmed.replace(" ", "T") + "Z" : trimmed;
+  const time = Date.parse(normalized);
+  if (!Number.isFinite(time)) return "Time unavailable";
+  const elapsed = now - time;
+  if (elapsed < -60000) return "Future timestamp";
+  const minutes = Math.max(0, Math.floor(elapsed / 60000));
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}

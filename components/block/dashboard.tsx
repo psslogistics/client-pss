@@ -1,6 +1,6 @@
 "use client";
 
-import { normalizeDashboardSummary } from "@/lib/client-dashboard-summary";
+import { normalizeDashboardSummary, dashboardRelativeTime as relativeTime } from "@/lib/client-dashboard-summary";
 import { useState, useEffect, type ComponentProps } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
@@ -66,17 +66,6 @@ function DeferredDashboardOperations(props: ComponentProps<typeof ClientDashboar
   return enabled
     ? <ClientDashboardOperations {...props} />
     : <div className="grid min-h-[20rem] grid-cols-1 gap-6 lg:h-[32rem] lg:grid-cols-3" aria-label="Loading operations" role="status"><div className="rounded-xl border border-border bg-card/70 animate-pulse" /><div className="rounded-xl border border-border bg-card/70 animate-pulse" /><div className="rounded-xl border border-border bg-card/70 animate-pulse" /></div>;
-}
-
-function relativeTime(value: string) {
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) return "Recently";
-  const minutes = Math.max(0, Math.floor((Date.now() - time) / 60000));
-  if (minutes < 1) return "Just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
 }
 
 function clientActivityTitle(action: unknown) {
@@ -550,7 +539,7 @@ export default function Dashboard() {
          <div className="h-[34rem] flex flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-sm lg:col-span-1">
           <div className="flex items-center justify-between border-b border-border px-5 py-4 shrink-0">
             <h3 className="text-sm font-semibold text-foreground">Recent Activity</h3>
-            <span className="text-xs text-muted-foreground">Last 72 hours</span>
+            <span className="text-xs text-muted-foreground">Latest 12 events</span>
           </div>
           <div className="px-4 pt-2 pb-4 flex-1 overflow-y-auto custom-scrollbar">
             <ol className="relative space-y-1">
