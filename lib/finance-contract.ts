@@ -36,7 +36,7 @@ export function walletTotals<T extends WalletTransaction>(transactions: T[]) {
 }
 
 export const financeStatus = (item: FinanceRecord) => String(item.status ?? "").trim().toLowerCase();
-export const isExcludedFinanceRecord = (item: FinanceRecord) => ["void", "cancelled", "canceled"].includes(financeStatus(item));
+export const isExcludedFinanceRecord = (item: FinanceRecord) => ["void", "voided", "cancelled", "canceled"].includes(financeStatus(item));
 export const isPendingFinanceRecord = (item: FinanceRecord) => financeStatus(item) === "pending";
 export const isPaidFinanceRecord = (item: FinanceRecord) => ["paid", "settled", "completed"].includes(financeStatus(item));
 export const isFailedFinanceRecord = (item: FinanceRecord) => ["failed", "rejected"].includes(financeStatus(item));

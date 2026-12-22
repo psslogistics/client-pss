@@ -1,7 +1,7 @@
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { zipSync } from "fflate";
-import { formatDate, localBillingRange, localDateInput } from "@/lib/date-format";
+import { billingDateKey, formatBillingDate, indiaBillingRange } from "@/lib/billing-date";
 import { buildWorkbook, type WorkbookCell } from "@/lib/xlsx";
 import { amountInWords, cycleInvoiceNumber, statementInvoiceNumber } from "@/lib/invoice-contract";
 import { isExcludedFinanceRecord, isFinanceReviewRecord } from "@/lib/finance-contract";
@@ -60,7 +60,7 @@ const billedTotal = (billable: BillingExportRecord[]) => sumMoney(billable.map((
 const downloadBytes = (bytes: ArrayBuffer, filename: string, type: string) => { const url = URL.createObjectURL(new Blob([bytes], { type })); const link = document.createElement("a"); link.href = url; link.download = filename; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); };
 // Billing cycles are inclusive: a 30-day cycle contains today plus the prior
 // 29 local calendar days, matching the Reports date-range semantics.
-const billingPeriod = localBillingRange;
+const billingPeriod = indiaBillingRange;
 
 function makeXlsx(records: BillingExportRecord[], days: number, now: Date) {
   const period = billingPeriod(days, now);
@@ -69,13 +69,13 @@ function makeXlsx(records: BillingExportRecord[], days: number, now: Date) {
     shipmentInvoiceNumber(record), clientShipmentReference(record, "Pending reference"), record.shipment_pss_reference, providerReference(record), record.tracking_number,
     record.shipment_origin, record.shipment_destination, text(record.shipment_origin_address?.name), record.shipment_consignee ?? text(record.shipment_destination_address?.name),
     addressText(record.shipment_origin_address), addressText(record.shipment_destination_address), record.pieces ?? null, record.total_weight_kg ?? null,
-    record.pricing?.chargeableWeightKg ?? null, dimensionsText(record.dimensions), record.declared_value ?? null, record.created_at, record.status, record.due_date ?? null,
+    record.pricing?.chargeableWeightKg ?? null, dimensionsText(record.dimensions), record.declared_value ?? null, billingDateKey(record.created_at), record.status, billingDateKey(record.due_date),
     breakupText(record), taxFor(record), record.adjustments?.map((item) => `${item.component_code}: ${money(item.previous_amount)} -> ${money(item.new_amount)} (${item.reason})`).join(" | "),
     record.amendments?.map((item) => `${item.amendment_type}: ${money(item.previous_amount)} -> ${money(item.new_amount)} (${item.reason})`).join(" | "), record.amount, isExcluded(record) ? "Excluded" : "Included",
   ] as WorkbookCell[]);
   const billable = records.filter((record) => !isExcluded(record));
   return buildWorkbook([
-    { name: "Billing summary", headers: ["Field", "Value"], rows: [["Period", `${period.start} to ${period.end}`], ["Generated at", localDateInput(now)], ["Records exported", records.length], ["Billable records", billable.length], ["Excluded records", records.length - billable.length], ["Final billed total (INR)", billedTotal(billable)]], columnWidths: [25, 34], numericColumns: [1], autoFilter: false },
+    { name: "Billing summary", headers: ["Field", "Value"], rows: [["Period", `${period.start} to ${period.end}`], ["Generated at", billingDateKey(now.toISOString())], ["Records exported", records.length], ["Billable records", billable.length], ["Excluded records", records.length - billable.length], ["Final billed total (INR)", billedTotal(billable)]], columnWidths: [25, 34], numericColumns: [1], autoFilter: false },
     { name: `Billing ${days} days`, headers, rows, columnWidths: [18, 22, 18, 16, 18, 20, 20, 20, 22, 34, 34, 10, 14, 20, 24, 16, 22, 14, 22, 42, 14, 42, 42, 16, 20], numericColumns: [11, 12, 13], currencyColumns: [15, 20, 23], dateColumns: [16, 18] },
   ]);
 }
@@ -93,7 +93,7 @@ function makeSummaryPdf(records: BillingExportRecord[], days: number, now: Date)
   const subtotal = Math.max(0, sumMoney([total, weightCredits, -taxTotal]));
   const generatedAt = now;
   const period = billingPeriod(days, generatedAt);
-  const generated = formatDate(period.end);
+  const generated = formatBillingDate(period.end);
   const cycleNumber = cycleInvoiceNumber(period.start, period.end);
   pdf.setProperties({ title: `PSS Logistics Billing Statement ${cycleNumber}`, subject: "Consolidated shipment billing statement; not a tax invoice", creator: "PSS Logistics" });
   const drawHeader = () => {
@@ -116,7 +116,7 @@ function makeSummaryPdf(records: BillingExportRecord[], days: number, now: Date)
     body: billable.map((record, index) => {
       const lr = clientShipmentReference(record, "Reference pending");
       const invoice = shipmentInvoiceNumber(record);
-      return [String(index + 1), `${invoice}\nShipment ref: ${lr}\nDate: ${formatDate(record.shipment_created_at ?? record.created_at)}`, `${text(record.shipment_origin) || "Not provided"} -> ${text(record.shipment_destination) || "Not provided"}\nConsignee: ${text(record.shipment_consignee) || "Not provided"}`, `${text(record.pieces ?? 1)} boxes\n${text(record.total_weight_kg ?? "Not recorded")} kg`, breakupText(record) || "Included in shipment total", `Rs. ${money(record.amount)}`];
+      return [String(index + 1), `${invoice}\nShipment ref: ${lr}\nBilling date: ${formatBillingDate(record.created_at)}`, `${text(record.shipment_origin) || "Not provided"} -> ${text(record.shipment_destination) || "Not provided"}\nConsignee: ${text(record.shipment_consignee) || "Not provided"}`, `${text(record.pieces ?? 1)} boxes\n${text(record.total_weight_kg ?? "Not recorded")} kg`, breakupText(record) || "Included in shipment total", `Rs. ${money(record.amount)}`];
     }),
     margin: { left: margin, right: margin, top: 74, bottom: 54 },
     tableWidth: pageWidth - margin * 2,

@@ -1,6 +1,7 @@
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
-import { formatDate } from "@/lib/date-format";
+import { formatBillingDate } from "@/lib/billing-date";
+import { isExcludedFinanceRecord } from "@/lib/finance-contract";
 import { amountInWords, invoiceFileName, statementInvoiceNumber } from "@/lib/invoice-contract";
 
 export type InvoicePdfRecord = {
@@ -78,10 +79,7 @@ function clean(value: unknown, fallback: string) {
 function money(value: number) {
   return new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number.isFinite(value) ? value : 0);
 }
-function date(value: string | undefined) {
-  const parsed = value ? new Date(value) : new Date();
-  return Number.isNaN(parsed.getTime()) ? "Not provided" : formatDate(parsed.toISOString());
-}
+
 function line(doc: jsPDF, x1: number, y1: number, x2: number, y2: number, width = 0.6) {
   doc.setLineWidth(width); doc.setDrawColor(...INK); doc.line(x1, y1, x2, y2);
 }
@@ -132,10 +130,12 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   const rate = Number(record.rate ?? base / Math.max(quantity, 1));
   const invoiceNumber = statementInvoiceNumber(record);
   const publicReference = clean([record.lr_number, record.master_awb, record.tracking_number, record.reference_number].find((value) => String(value ?? "").trim()), "Pending reference");
-  const invoiceDate = date(record.created_at);
+  const invoiceDate = formatBillingDate(record.created_at);
+  const isVoid = isExcludedFinanceRecord(record);
 
   doc.setTextColor(...INK); doc.setFont("helvetica", "bold"); doc.setFontSize(18); doc.text("Shipment Billing Statement", LEFT, 38);
   doc.setFontSize(10); doc.text("PSS LOGISTICS", PAGE_W - LEFT, 38, { align: "right" });
+  if (isVoid) doc.text("VOID - NOT PAYABLE", PAGE_W - LEFT, 48, { align: "right" });
   doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.text(`Statement reference: ${invoiceNumber}`, LEFT, 56); doc.text(`Statement date: ${invoiceDate}`, PAGE_W - LEFT, 56, { align: "right" });
   line(doc, LEFT, 66, PAGE_W - LEFT, 66, 0.8);
 
@@ -153,7 +153,7 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   const tableY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? metaY + 50) + 14;
   autoTable(doc, { startY: tableY, head: [["#", "Description of services", "HSN/SAC", "Qty", "Rate", "Amount"]], body: [["1", itemDescription, clean(record.hsn_sac, "996812"), String(quantity), `Rs. ${money(rate)}`, `Rs. ${money(base)}`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, rowPageBreak: "auto", styles: { font: "helvetica", fontSize: 8, cellPadding: 7, overflow: "linebreak", minCellHeight: 42, valign: "top", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [24, 24, 24], textColor: 255, fontStyle: "bold", halign: "center" }, columnStyles: { 0: { cellWidth: 24, halign: "center" }, 1: { cellWidth: 247.28 }, 2: { cellWidth: 58, halign: "center" }, 3: { cellWidth: 46, halign: "right" }, 4: { cellWidth: 68, halign: "right" }, 5: { cellWidth: 80, halign: "right" } } });
   const subtotalY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? tableY + 90) + 10;
-  const totals = [["Subtotal", `Rs. ${money(base)}`], ...(splitTax.length && Math.round(splitTax.reduce((sum, line) => sum + line.amount, 0) * 100) === Math.round(tax * 100) ? splitTax.map(line => [line.code.toUpperCase(), `Rs. ${money(line.amount)}`]) : tax ? [[taxRate ? `GST @ ${taxRate}%` : "GST", `Rs. ${money(tax)}`]] : []), ...(roundOff ? [["Round off", `Rs. ${money(roundOff)}`]] : []), ...(weightCredit ? [["Weight credit", `Rs. -${money(weightCredit)}`]] : []), ["Total", `Rs. ${money(total)}`]];
+  const totals = [["Subtotal", `Rs. ${money(base)}`], ...(splitTax.length && Math.round(splitTax.reduce((sum, line) => sum + line.amount, 0) * 100) === Math.round(tax * 100) ? splitTax.map(line => [line.code.toUpperCase(), `Rs. ${money(line.amount)}`]) : tax ? [[taxRate ? `GST @ ${taxRate}%` : "GST", `Rs. ${money(tax)}`]] : []), ...(roundOff ? [["Round off", `Rs. ${money(roundOff)}`]] : []), ...(weightCredit ? [["Weight credit", `Rs. -${money(weightCredit)}`]] : []), [isVoid ? "Historical total" : "Total", `Rs. ${money(total)}`]];
   autoTable(doc, { startY: subtotalY, body: totals, margin: { left: 330, right: LEFT }, tableWidth: 194, styles: { font: "helvetica", fontSize: 8, cellPadding: 5, lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, columnStyles: { 0: { cellWidth: 100, fontStyle: "bold" }, 1: { cellWidth: 94, halign: "right" } }, didParseCell: (hook) => { if (hook.row.index === totals.length - 1) hook.cell.styles.fontStyle = "bold"; } });
   const totalsBottom = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? subtotalY + 80);
   let lowerY = totalsBottom + 12;
@@ -164,9 +164,9 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
     line(doc, LEFT, 66, PAGE_W - LEFT, 66, 0.8);
     lowerY = 82;
   }
-  cell(doc, LEFT, lowerY, 540, 46, `Amount chargeable in words\nINR ${amountInWords(total)}`, { bold: true, size: 8 });
+  cell(doc, LEFT, lowerY, 540, 46, `${isVoid ? "Historical amount in words" : "Amount chargeable in words"}\nINR ${amountInWords(total)}`, { bold: true, size: 8 });
   cell(doc, LEFT, lowerY + 58, 260, 68, `Company's PAN: ${clean(record.seller_pan, "Not configured")}\n\nBilling statement only. This is not a tax invoice.`, { size: 8 });
-  cell(doc, LEFT + 280, lowerY + 58, 260, 68, `Payment details\nBank: ${clean(record.bank_name, "Not configured")}\nAccount: ${clean(record.bank_account_number, "Not configured")}\nIFSC: ${clean(record.bank_branch_ifsc, "Not configured")}`, { size: 8 });
+  cell(doc, LEFT + 280, lowerY + 58, 260, 68, isVoid ? "VOID - NOT PAYABLE\nRetained for history only." : `Payment details\nBank: ${clean(record.bank_name, "Not configured")}\nAccount: ${clean(record.bank_account_number, "Not configured")}\nIFSC: ${clean(record.bank_branch_ifsc, "Not configured")}`, { size: 8 });
   cell(doc, LEFT, lowerY + 136, 240, 38, "Customer's Seal and Signature", { size: 8 }); cell(doc, LEFT + 240, lowerY + 136, 300, 38, "for PSS LOGISTICS\nAuthorised Signatory", { bold: true, align: "right", size: 8 });
   doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.text("Billing statement only - Not a tax invoice", PAGE_W / 2, lowerY + 194, { align: "center" });
   return { doc, invoiceNumber };

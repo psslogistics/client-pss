@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 const source = await readFile(new URL("../lib/billing-export.ts", import.meta.url), "utf8");
 const block = await readFile(new URL("../components/block/billingInvoiceManagement.tsx", import.meta.url), "utf8");
 const invoice = await readFile(new URL("../lib/invoice-pdf.ts", import.meta.url), "utf8");
-const dates = await readFile(new URL("../lib/date-format.ts", import.meta.url), "utf8");
+const dates = await readFile(new URL("../lib/billing-date.ts", import.meta.url), "utf8");
 const worker = await readFile(new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
 const checks = [
   ["linked statement numbering is shared by exports and panel", source.includes("const shipmentInvoiceNumber = statementInvoiceNumber") && block.includes("statementInvoiceNumber(row)")],
@@ -15,8 +15,8 @@ const checks = [
   ["invoice contains shipment article fields", ["LR / AWB / Tracking", "Route and consignee", "Boxes / weight", "Charge breakup", "Amount"].every((field) => source.includes(field))],
   ["cancelled records are excluded from totals", source.includes("isExcluded") && source.includes("billedTotal(billable)") && source.includes("!isExcluded(record)")],
   ["PDF and XLSX are delivered together", source.includes("application/zip") && source.includes(".xlsx") && source.includes(".pdf")],
-  ["billing dates are local-date safe", source.includes("billingPeriod") && source.includes("localBillingRange") && dates.includes("setHours(0, 0, 0, 0)")],
-  ["billing cycles are inclusive local days", dates.includes("start.getDate() - (days - 1)")],
+  ["billing dates are local-date safe", source.includes("billingPeriod") && source.includes("indiaBillingRange") && dates.includes("Asia/Kolkata")],
+  ["billing cycles are inclusive local days", dates.includes("midnight - (days - 1) * dayMs")],
   ["consolidated PDF shows separate subtotal and taxes", source.includes("const taxTotal") && source.includes("const subtotal") && source.includes('pdf.text(`Rs. ${money(taxTotal)}`')],
   ["invoice amount is rendered in words", source.includes("amountInWords(total)")],
   ["shipment PDF avoids invented legal identity and labels statement accurately", block.includes("billing statement") && invoice.includes("Shipment Billing Statement") && invoice.includes("Billing statement only. This is not a tax invoice.") && !invoice.includes("EXAMPLE_INVOICE_") && !block.includes("EXAMPLE_INVOICE_")],
