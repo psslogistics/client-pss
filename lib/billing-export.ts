@@ -1,3 +1,4 @@
+import { positiveRecordedKg, recordedChargeableWeightKg, recordedWeightLabel } from "@/lib/recorded-shipment-weight";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { zipSync } from "fflate";
@@ -30,6 +31,7 @@ export type BillingExportRecord = {
   shipment_consignee?: string;
   shipment_description?: string;
   total_weight_kg?: number;
+  chargeable_weight_kg?: number | string | null;
   declared_value?: number;
   pieces?: number;
   edd?: string;
@@ -64,12 +66,12 @@ const billingPeriod = indiaBillingRange;
 
 function makeXlsx(records: BillingExportRecord[], days: number, now: Date) {
   const period = billingPeriod(days, now);
-  const headers = ["Billing reference", "Shipment reference", "PSS Reference", "LR / AWB / Tracking", "Tracking", "From", "To", "Consignor", "Consignee", "Origin address", "Destination address", "Pieces", "Weight (kg)", "Chargeable weight (kg)", "Dimensions", "Declared value", "Billing date", "Status", "Due date", "Charge breakup", "Tax", "Adjustments", "Amendments", "Total", "Billing total status"];
+  const headers = ["Billing reference", "Shipment reference", "PSS Reference", "LR / AWB / Tracking", "Tracking", "From", "To", "Consignor", "Consignee", "Origin address", "Destination address", "Pieces", "Declared weight (kg)", "Recorded chargeable weight (kg)", "Dimensions", "Declared value", "Billing date", "Status", "Due date", "Charge breakup", "Tax", "Adjustments", "Amendments", "Total", "Billing total status"];
   const rows: WorkbookCell[][] = records.map((record) => [
     shipmentInvoiceNumber(record), clientShipmentReference(record, "Pending reference"), record.shipment_pss_reference, providerReference(record), record.tracking_number,
     record.shipment_origin, record.shipment_destination, text(record.shipment_origin_address?.name), record.shipment_consignee ?? text(record.shipment_destination_address?.name),
-    addressText(record.shipment_origin_address), addressText(record.shipment_destination_address), record.pieces ?? null, record.total_weight_kg ?? null,
-    record.pricing?.chargeableWeightKg ?? null, dimensionsText(record.dimensions), record.declared_value ?? null, billingDateKey(record.created_at), record.status, billingDateKey(record.due_date),
+    addressText(record.shipment_origin_address), addressText(record.shipment_destination_address), record.pieces ?? null, positiveRecordedKg(record.total_weight_kg),
+    recordedChargeableWeightKg(record), dimensionsText(record.dimensions), record.declared_value ?? null, billingDateKey(record.created_at), record.status, billingDateKey(record.due_date),
     breakupText(record), taxFor(record), record.adjustments?.map((item) => `${item.component_code}: ${money(item.previous_amount)} -> ${money(item.new_amount)} (${item.reason})`).join(" | "),
     record.amendments?.map((item) => `${item.amendment_type}: ${money(item.previous_amount)} -> ${money(item.new_amount)} (${item.reason})`).join(" | "), record.amount, isExcluded(record) ? "Excluded" : "Included",
   ] as WorkbookCell[]);
@@ -116,7 +118,7 @@ function makeSummaryPdf(records: BillingExportRecord[], days: number, now: Date)
     body: billable.map((record, index) => {
       const lr = clientShipmentReference(record, "Reference pending");
       const invoice = shipmentInvoiceNumber(record);
-      return [String(index + 1), `${invoice}\nShipment ref: ${lr}\nBilling date: ${formatBillingDate(record.created_at)}`, `${text(record.shipment_origin) || "Not provided"} -> ${text(record.shipment_destination) || "Not provided"}\nConsignee: ${text(record.shipment_consignee) || "Not provided"}`, `${text(record.pieces ?? 1)} boxes\n${text(record.total_weight_kg ?? "Not recorded")} kg`, breakupText(record) || "Included in shipment total", `Rs. ${money(record.amount)}`];
+      return [String(index + 1), `${invoice}\nShipment ref: ${lr}\nBilling date: ${formatBillingDate(record.created_at)}`, `${text(record.shipment_origin) || "Not provided"} -> ${text(record.shipment_destination) || "Not provided"}\nConsignee: ${text(record.shipment_consignee) || "Not provided"}`, `${text(record.pieces ?? 1)} boxes\nDeclared:\n${recordedWeightLabel(record.total_weight_kg)}${recordedChargeableWeightKg(record) !== null ? `\nRecorded\nchargeable:\n${recordedWeightLabel(recordedChargeableWeightKg(record))}` : ""}`, breakupText(record) || "Included in shipment total", `Rs. ${money(record.amount)}`];
     }),
     margin: { left: margin, right: margin, top: 74, bottom: 54 },
     tableWidth: pageWidth - margin * 2,

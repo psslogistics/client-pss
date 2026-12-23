@@ -40,14 +40,15 @@ const supportSource = await readFile(new URL("../components/block/supportTicketC
 const shipmentsSource = await readFile(new URL("../components/block/allShipments.tsx", import.meta.url), "utf8");
 const dashboardSource = await readFile(new URL("../components/block/dashboard.tsx", import.meta.url), "utf8");
 const dashboardOperationsSource = await readFile(new URL("../components/block/client-dashboard-operations.tsx", import.meta.url), "utf8");
-const workerSource = await readFile(new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
+const workerSource = await readFile(process.env.PSS_WORKER_SOURCE || new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
 assert.match(labelSource, /Do not recursively infer a wrapper's type/);
 assert.match(labelSource, /expectedStickerCount\(boxes\)/);
 assert.match(labelPdfSource, /pdf\.embedPng/);
 assert.match(labelPdfSource, /pdf\.embedPage/);
 assert.match(labelPdfSource, /595\.28, 841\.89/);
 assert.match(labelPdfSource, /a4: \{ width: a4Points\[0\] - 12, height: a4Points\[1\] - 18, columns: 1, rows: 1/);
-assert.match(trackingSource, /invoiceNumberForLr\(lrn\)/);
+assert.match(trackingSource, /clientShipmentIdentity\(row\)/);
+assert.doesNotMatch(trackingSource, /invoiceNumberForLr\(/);
 assert.match(trackingSource, /dashboard\/supportTicketCreation/);
 assert.match(trackingSource, /dashboard\/weightReconciliation/);
 assert.match(trackingSource, /dashboard\/ndrExceptions/);

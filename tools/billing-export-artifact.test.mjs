@@ -9,11 +9,11 @@ import { downloadBillingExport } from "../lib/billing-export.ts";
 test("billing ZIP reconciles valid and excluded rows, AWB references, credits and the statement date", async () => {
   const shared = { status: "paid", linked_shipment_id: "fixture-link", shipment_link_status: "linked", created_at: "2026-12-09T18:31:00.000Z" };
   const rows = [
-    { ...shared, id: "a", invoice_number: "INV-SAVED-42", master_awb: "AWB-42", amount: 0.1, line_items: [
+    { ...shared, id: "a", total_weight_kg: 3, pricing: { chargeableWeightKg: 36 }, chargeable_weight_kg: 60, invoice_number: "INV-SAVED-42", master_awb: "AWB-42", amount: 0.1, line_items: [
       { code: "freight", label: "Freight", amount: 100 }, { code: "gst", label: "GST", amount: 18 },
       { code: "weight_reconciliation_credit", label: "Weight credit", amount: -117.9 },
     ] },
-    { ...shared, id: "b", lr_number: "LR-17", amount: 0.2 },
+    { ...shared, id: "b", total_weight_kg: 3, lr_number: "LR-17", amount: 0.2 },
     { ...shared, id: "void", lr_number: "VOID-99", status: "void", amount: 999 },
     { ...shared, id: "review", amount: 55, linked_shipment_id: null, shipment_link_status: "unlinked" },
   ];
@@ -34,6 +34,11 @@ test("billing ZIP reconciles valid and excluded rows, AWB references, credits an
     const details = strFromU8(workbook["xl/worksheets/sheet2.xml"]);
     assert.match(summary, /r="B3"[^>]*>.*?2026-12-10/);
     assert.match(summary, /r="B7"[^>]*><v>0\.3<\/v>/);
+    assert.match(details, /r="M2" s="2"><v>3<\/v>/);
+    assert.match(details, /Recorded chargeable weight \(kg\)/);
+    assert.match(details, /r="N2" s="2"><v>60<\/v>/);
+    assert.match(details, /r="M3" s="2"><v>3<\/v>/);
+    assert.doesNotMatch(details, /r="N3"/);
     assert.match(details, /r="Q2" s="4"><v>46366<\/v>/);
     assert.match(details, /r="D2"[^>]*>.*?AWB-42/);
     assert.match(details, /r="A2"[^>]*>.*?INV-SAVED-42/);
@@ -45,6 +50,8 @@ test("billing ZIP reconciles valid and excluded rows, AWB references, credits an
     const pdfText = Buffer.from(pdfBytes).toString("latin1");
     assert.match(pdfText, /INV-SAVED-42/);
     assert.match(pdfText, /AWB-42/);
+    assert.match(pdfText, /\(Declared:\)[\s\S]{0,120}\(3 kg\)/);
+    assert.match(pdfText, /\(Recorded\)[\s\S]{0,120}\(chargeable:\)[\s\S]{0,120}\(60 kg\)/);
     assert.doesNotMatch(pdfText, /VOID-99/);
     assert.match(pdfText, /Excluded records: 2/);
     assert.match(pdfText, /Billing date: 10-12-2026/);

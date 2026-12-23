@@ -1,3 +1,4 @@
+import { recordedChargeableWeightKg, recordedWeightLabel } from "@/lib/recorded-shipment-weight";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { formatBillingDate } from "@/lib/billing-date";
@@ -47,6 +48,7 @@ export type InvoicePdfRecord = {
   tracking_number?: string;
   pieces?: number;
   weight_kg?: number;
+  chargeable_weight_kg?: number | string | null;
   dimensions?: Array<Record<string, unknown>> | Record<string, unknown> | null;
   reference_number?: string;
   seller_name?: string;
@@ -144,11 +146,12 @@ export function createInvoicePdf(record: InvoicePdfRecord) {
   cell(doc, LEFT + boxW + 18, boxY, boxW, boxH, `Billed client\n${clean(record.client_name ?? record.buyer_name, "Client account")}\n${record.client_address ?? record.buyer_address ?? "Billing address not provided"}${record.client_gstin ?? record.buyer_gstin ? `\nGSTIN: ${record.client_gstin ?? record.buyer_gstin}` : "\nGSTIN not provided"}${record.client_state ?? record.buyer_state ? `\n${record.client_state ?? record.buyer_state}` : ""}`, { bold: true, size: 8 });
 
   const metaY = 190;
-  autoTable(doc, { startY: metaY, head: [["LR / LRN", "Shipment reference", "Route", "Boxes / weight"]], body: [[clean(record.lr_number, "Pending"), publicReference, `${clean(record.origin, "Not provided")} -> ${clean(record.destination, "Not provided")}`, `${record.pieces ?? 1} / ${record.weight_kg ?? "-"} kg`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, styles: { font: "helvetica", fontSize: 8, cellPadding: 6, overflow: "linebreak", minCellHeight: 26, valign: "middle", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [238, 238, 238], textColor: [...INK], fontStyle: "bold" }, columnStyles: { 0: { cellWidth: 82 }, 1: { cellWidth: 122 }, 2: { cellWidth: 251.28 }, 3: { cellWidth: 68, halign: "right" } } });
+  autoTable(doc, { startY: metaY, head: [["LR / LRN", "Shipment reference", "Route", "Boxes / declared weight"]], body: [[clean(record.lr_number, "Pending"), publicReference, `${clean(record.origin, "Not provided")} -> ${clean(record.destination, "Not provided")}`, `${record.pieces ?? 1} / ${recordedWeightLabel(record.weight_kg)}`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, styles: { font: "helvetica", fontSize: 8, cellPadding: 6, overflow: "linebreak", minCellHeight: 26, valign: "middle", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [238, 238, 238], textColor: [...INK], fontStyle: "bold" }, columnStyles: { 0: { cellWidth: 82 }, 1: { cellWidth: 122 }, 2: { cellWidth: 251.28 }, 3: { cellWidth: 68, halign: "right" } } });
 
 
   const chargeBreakup = invoiceLines.map((item) => `${clientChargeLabel(item.label)}${item.marker ?? ""}: Rs. ${money(item.amount)}`).join("\n");
-  const shipmentDetails = [...(record.pricing?.chargeableWeightKg != null ? [`Chargeable weight: ${record.pricing.chargeableWeightKg} kg`] : []), `Service: ${clean(record.service_description, "B2B COURIER SERVICE")}`, `Consignor: ${clean(record.consignor, "Not provided")}`, `Consignee: ${clean(record.consignee, "Not provided")}`, `Dimensions: ${dimensionsText(record.dimensions)}`].join("\n");
+  const chargeableWeight = recordedChargeableWeightKg(record);
+  const shipmentDetails = [...(chargeableWeight !== null ? [`Recorded chargeable weight: ${recordedWeightLabel(chargeableWeight)}`] : []), `Service: ${clean(record.service_description, "B2B COURIER SERVICE")}`, `Consignor: ${clean(record.consignor, "Not provided")}`, `Consignee: ${clean(record.consignee, "Not provided")}`, `Dimensions: ${dimensionsText(record.dimensions)}`].join("\n");
   const itemDescription = [shipmentDetails, chargeBreakup].filter(Boolean).join("\n\n");
   const tableY = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? metaY + 50) + 14;
   autoTable(doc, { startY: tableY, head: [["#", "Description of services", "HSN/SAC", "Qty", "Rate", "Amount"]], body: [["1", itemDescription, clean(record.hsn_sac, "996812"), String(quantity), `Rs. ${money(rate)}`, `Rs. ${money(base)}`]], margin: { left: LEFT, right: LEFT }, tableWidth: PAGE_W - LEFT * 2, rowPageBreak: "auto", styles: { font: "helvetica", fontSize: 8, cellPadding: 7, overflow: "linebreak", minCellHeight: 42, valign: "top", lineColor: [203, 213, 225], lineWidth: 0.4, textColor: [...INK] }, headStyles: { fillColor: [24, 24, 24], textColor: 255, fontStyle: "bold", halign: "center" }, columnStyles: { 0: { cellWidth: 24, halign: "center" }, 1: { cellWidth: 247.28 }, 2: { cellWidth: 58, halign: "center" }, 3: { cellWidth: 46, halign: "right" }, 4: { cellWidth: 68, halign: "right" }, 5: { cellWidth: 80, halign: "right" } } });
