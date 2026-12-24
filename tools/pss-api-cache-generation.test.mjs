@@ -26,7 +26,7 @@ test("actual pssApi read generations reject late cache writes and pure fresh rea
   const pssApi = module.exports.pssApi;
   const old = deferred(), fresh = deferred();
   let readCount = 0;
-  const response = value => new Response(JSON.stringify({ value }), { status: 200 });
+  const response = value => new Response(JSON.stringify({ ok: true, value }), { status: 200 });
   globalThis.fetch = async (url, init) => {
     records.push({ url, init });
     if (init.method === "POST") return response("committed");

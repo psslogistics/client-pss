@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { recoveryCookieName, recoveryCookieOptions, recoveryIdentity } from '@/lib/password-recovery'
+import { verifiedPasswordSession } from '@/lib/server-password-change'
 
 function safeNextPath(value: string | null) {
   if (!value || !value.startsWith('/') || value.startsWith('//')) return '/dashboard';
@@ -12,12 +14,31 @@ function safeNextPath(value: string | null) {
 }
 
 export async function GET(request: Request) {
-  const url = new URL(request.url); const code = url.searchParams.get('code'); const next = safeNextPath(url.searchParams.get('next'));
+  const url = new URL(request.url);
+  const code = url.searchParams.get('code');
+  const next = safeNextPath(url.searchParams.get('next'));
+  const flowId = url.searchParams.get('sb_flow_id');
   const response = NextResponse.redirect(new URL(next, url.origin));
+  const resetRequested = next === '/reset-password';
+  const secure = url.protocol === 'https:' || process.env.NODE_ENV === 'production';
   if (code) {
     const supabase = await createClient();
-    const { error } = await supabase.auth.exchangeCodeForSession(code);
-    if (!error && next === '/reset-password') response.cookies.set('pss_password_recovery', '1', { httpOnly: true, secure: url.protocol === 'https:', sameSite: 'lax', maxAge: 600, path: '/reset-password' });
+    // The locked Auth SDK appends sb_flow_id to PKCE redirects. In a server
+    // callback pass it explicitly, otherwise concurrent auth flows may use
+    // the wrong legacy code verifier.
+    const { data, error } = await supabase.auth.exchangeCodeForSession(code, flowId !== null ? { flowId } : undefined);
+    if (!error && resetRequested && data.user && data.session && 'redirectType' in data && data.redirectType === 'recovery') {
+      const verified = await verifiedPasswordSession(supabase);
+      if (verified?.userId === data.user.id && verified.accessToken === data.session.access_token) {
+        response.cookies.set(recoveryCookieName, recoveryIdentity(verified.userId, verified.sessionId), recoveryCookieOptions(secure));
+        return response;
+      }
+    }
+  }
+  if (resetRequested) {
+    const invalid = NextResponse.redirect(new URL('/reset-password?error=reset-link-required', url.origin));
+    invalid.cookies.set(recoveryCookieName, '', recoveryCookieOptions(secure, 0));
+    return invalid;
   }
   return response;
 }

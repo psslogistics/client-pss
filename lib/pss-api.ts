@@ -178,7 +178,16 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
   try {
     const endpoint = `${baseUrl.replace(/\/$/, "")}${path}`;
     const idempotencyKey = mutating ? (new Headers(init.headers).get("Idempotency-Key") ?? crypto.randomUUID()) : undefined;
-    const requestHeaders = (accessToken: string) => ({ Authorization: `Bearer ${accessToken}`, ...(init.body ? { "content-type": "application/json" } : {}), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}), ...init.headers });
+    const requestHeaders = (accessToken: string) => {
+      // RequestInit accepts plain objects, tuples, and Headers instances.
+      // Preserve ordinary caller metadata, but never let it replace auth or
+      // change the idempotency key between an initial attempt and a retry.
+      const headers = new Headers(init.headers);
+      headers.set("Authorization", `Bearer ${accessToken}`);
+      if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+      if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
+      return headers;
+    };
     let response = await fetch(endpoint, { ...init, cache: providerRefresh ? "no-store" : init.cache, signal: controller.signal, headers: requestHeaders(session.access_token) });
     // A token can expire between getSession() and the route request. Refresh
     // once and retry the same request before surfacing an auth failure. This
@@ -191,9 +200,17 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
       if (refreshedToken) response = await fetch(endpoint, { ...init, cache: providerRefresh ? "no-store" : init.cache, signal: controller.signal, headers: requestHeaders(refreshedToken) });
       else { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } }); }
     }
-    const payload = await response.json().catch(() => ({})) as T & { error?: { message?: string; user_safe_message?: string } };
+    const payload = await response.json().catch(() => null) as T & { ok?: boolean; error?: { message?: string; user_safe_message?: string } } | null;
     if (response.status === 401) { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, payload); }
-    if (!response.ok) throw new PssApiError(payload.error?.user_safe_message || payload.error?.message || "The PSS API request failed.", response.status, payload);
+    if (!response.ok) throw new PssApiError(payload?.error?.user_safe_message || payload?.error?.message || "The PSS API request failed.", response.status, payload);
+    // Every authenticated Worker JSON success, including pending/202, has
+    // ok:true. A proxy/login page or malformed 2xx body is not confirmation.
+    // Do not cache it or let mutation consumers report a false success.
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.ok !== true) {
+      if (mutating || providerRefresh) broadcastDataInvalidation();
+      const message = mutating ? "The server response did not confirm this operation. Refresh and check the existing record before retrying." : "The server did not return a valid response. Please refresh and try again.";
+      throw new PssApiError(message, 502, { error: { category: "server", user_safe_message: message, retryable: !mutating } });
+    }
     if (!mutating && !providerRefresh && !bypassCache && requestGeneration === readCacheGeneration) {
       const expiresAt = Date.now() + GET_CACHE_TTL_MS;
       getCache.set(cacheKey, { expiresAt, value: payload });
@@ -231,31 +248,45 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
 export async function pssApiFile(path: string): Promise<{ blob: Blob; contentType: string }> {
   if (!sessionInFlight) sessionInFlight = createClient().auth.getSession().finally(() => { sessionInFlight = null; });
   const { data: { session } } = await sessionInFlight;
-  if (!session?.access_token) throw new Error("Your session has expired. Please sign in again.");
+  if (!session?.access_token) { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
   const baseUrl = process.env.NEXT_PUBLIC_PSS_API_URL;
   if (!baseUrl) throw new Error("PSS API is not configured.");
   const endpoint = `${baseUrl.replace(/\/$/, "")}${path}`;
   const controller = new AbortController();
   const timeout = globalThis.setTimeout(() => controller.abort(), FILE_TIMEOUT_MS);
-  let response: Response;
   try {
-    response = await fetch(endpoint, { signal: controller.signal, headers: { Authorization: `Bearer ${session.access_token}` } });
+    const download = (accessToken: string) => fetch(endpoint, { cache: "no-store", signal: controller.signal, headers: { Authorization: `Bearer ${accessToken}` } });
+    let response = await download(session.access_token);
+    if (response.status === 401) {
+      const refreshed = await createClient().auth.refreshSession();
+      const refreshedSession = refreshed.data.session;
+      if (refreshedSession?.access_token && refreshedSession.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+      if (refreshedSession?.access_token) response = await download(refreshedSession.access_token);
+    }
+    if (response.status === 401) {
+      await expireAuthSession();
+      throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } });
+    }
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const errorRecord = record(record(payload).error);
+      throw new PssApiError(typeof errorRecord.user_safe_message === "string" ? errorRecord.user_safe_message : typeof errorRecord.message === "string" ? errorRecord.message : "The document download failed.", response.status, payload);
+    }
+    const contentType = response.headers.get("content-type") || "application/octet-stream";
+    const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+    if (mediaType === "text/html" || mediaType === "application/xhtml+xml" || mediaType === "application/json" || mediaType.endsWith("+json")) {
+      throw new Error("The server returned a response instead of the requested document. Please try again.");
+    }
+    const blob = await response.blob();
+    if (!blob.size) throw new Error("The downloaded document is empty. Please try again.");
+    const current = await createClient().auth.getSession();
+    if (current.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+    return { blob, contentType };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw new Error("The document download timed out. Check the provider response and try again.");
     throw error;
   } finally {
+    // Keep the timeout active through body consumption, not just headers.
     globalThis.clearTimeout(timeout);
   }
-  if (response.status === 401) {
-    const refreshed = await createClient().auth.refreshSession();
-    const refreshedToken = refreshed.data.session?.access_token;
-    if (refreshedToken) response = await fetch(endpoint, { signal: AbortSignal.timeout(FILE_TIMEOUT_MS), headers: { Authorization: `Bearer ${refreshedToken}` } });
-  }
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({}));
-    const payloadRecord = record(payload);
-    const errorRecord = record(payloadRecord.error);
-    throw new PssApiError(typeof errorRecord.user_safe_message === "string" ? errorRecord.user_safe_message : typeof errorRecord.message === "string" ? errorRecord.message : "The document download failed.", response.status, payload);
-  }
-  return { blob: await response.blob(), contentType: response.headers.get("content-type") || "application/octet-stream" };
 }
