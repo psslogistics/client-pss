@@ -22,7 +22,7 @@ test("actual pssApi pins support requests to the expected actor and refuses cros
     assert.ok(!("expectedUserId" in init));
     const currentStatus = status;
     status = 200;
-    return new Response(JSON.stringify(currentStatus === 401 ? { error: { message: "expired" } } : { data: { id: "ticket" } }), { status: currentStatus });
+    return new Response(JSON.stringify(currentStatus === 401 ? { error: { message: "expired" } } : { ok: true, data: { id: "ticket" } }), { status: currentStatus });
   };
   try {
     const opts = { method: "POST", expectedUserId: "actorA", headers: { "Idempotency-Key": "fixture-key" }, body: '{"title":"Synthetic"}' };
@@ -33,13 +33,13 @@ test("actual pssApi pins support requests to the expected actor and refuses cros
     await assert.rejects(pssApi("/v1/tickets", opts), /account changed/);
     assert.equal(records.length, 1);
     assert.equal(refreshCount, 1);
-    assert.equal(records[0].init.headers.Authorization, "Bearer synthetic-token-a");
+    assert.equal(new Headers(records[0].init.headers).get("authorization"), "Bearer synthetic-token-a");
     refreshed = session("actorA", "synthetic-token-a-refreshed");
     status = 401;
     await pssApi("/v1/tickets", opts);
     assert.equal(records.length, 3);
-    assert.equal(records[1].init.headers["Idempotency-Key"], records[2].init.headers["Idempotency-Key"]);
-    assert.equal(records[2].init.headers.Authorization, "Bearer synthetic-token-a-refreshed");
+    assert.equal(new Headers(records[1].init.headers).get("idempotency-key"), new Headers(records[2].init.headers).get("idempotency-key"));
+    assert.equal(new Headers(records[2].init.headers).get("authorization"), "Bearer synthetic-token-a-refreshed");
   } finally {
     globalThis.fetch = originalFetch;
     if (originalUrl === undefined) delete process.env.NEXT_PUBLIC_PSS_API_URL; else process.env.NEXT_PUBLIC_PSS_API_URL = originalUrl;

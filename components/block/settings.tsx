@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bell, Check, ChevronRight, CreditCard, KeyRound, LockKeyhole, PlugZap, SlidersHorizontal, WalletCards, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getPssErrorDetails, pssApi } from "@/lib/pss-api";
@@ -55,7 +55,60 @@ function Choice({ label, value, selected, onClick }: { label: string; value: str
 function Preferences({ settings, update, save, couriers, loading, loadError, retry }: { settings: SettingsState; update: <K extends keyof SettingsState>(key: K, value: SettingsState[K]) => void; save: () => void; couriers: string[]; loading: boolean; loadError: string; retry: () => void }) { return <><SectionHeader title="Workspace preferences" detail="These defaults keep booking and reporting consistent across your account." icon={SlidersHorizontal} /><div className="space-y-5 p-4 sm:p-5">{loading ? <div className="space-y-5" role="status" aria-label="Loading workspace preferences" aria-busy="true"><SkeletonFormSection fields={3} /></div> : loadError ? <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive"><p className="font-semibold">Workspace configuration is unavailable.</p><p className="mt-1 text-xs">{loadError}</p><button type="button" onClick={retry} className="mt-3 rounded-lg border border-destructive/30 px-3 py-2 text-xs font-semibold hover:bg-destructive/10">Retry configuration</button></div> : <><SettingGroup label="Available couriers" detail="Only couriers enabled for this client account are shown."><div className="grid gap-2 sm:grid-cols-2">{couriers.map((courier) => <div key={courier} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3"><span className="text-xs font-semibold">{courier[0].toUpperCase() + courier.slice(1)}</span><span className="rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">Available</span></div>)}{!couriers.length && <p className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">No courier provider is currently available for this account.</p>}</div></SettingGroup><SettingGroup label="Default report range" detail="Applied when opening Reports; the range can still be changed there."><div className="flex flex-wrap gap-2">{["Current month", "Previous month", "Last 30 days"].map((range) => <Choice key={range} label={range} value="Reports and exports" selected={settings.reportRange === range} onClick={() => update("reportRange", range)} />)}</div></SettingGroup><SaveBar save={save} /></>}</div></>;
 }
 function Notifications({ settings, toggle, save }: { settings: SettingsState; toggle: (key: string) => void; save: () => void }) { const rows = [["shipment", "Shipment milestones", "Booking, pickup, in-transit, and delivery updates."], ["operations", "Operations attention", "NDR, exceptions, failed pickups, and RTO events."], ["finance", "Wallet and billing", "Low balance, invoices, weight disputes, and COD remittance."], ["support", "Support activity", "Ticket replies, escalations, and resolution updates."]]; return <><SectionHeader title="Notifications" detail="Keep important logistics events visible without filling the workspace with noise." icon={Bell} /><div className="divide-y divide-border/70 p-4 sm:p-5">{rows.map(([key, label, detail]) => <button key={key} type="button" onClick={() => toggle(key)} className="flex w-full items-center gap-3 py-3 text-left first:pt-0 last:pb-0"><span className={cn("grid size-5 place-items-center rounded-md border transition", settings.notifications[key] ? "border-primary bg-primary text-primary-foreground" : "border-input")}><Check className={cn("size-3", !settings.notifications[key] && "opacity-0")} /></span><span className="min-w-0 flex-1"><span className="block text-xs font-semibold">{label}</span><span className="mt-0.5 block text-[11px] text-muted-foreground">{detail}</span></span><span className="text-[10px] font-semibold text-muted-foreground">{settings.notifications[key] ? "On" : "Off"}</span></button>)}<SaveBar save={save} /></div></>; }
-function Security({ setNotice }: { setNotice: (value: string) => void }) { const [open, setOpen] = useState(false); const [password, setPassword] = useState(""); const [confirm, setConfirm] = useState(""); const [saving, setSaving] = useState(false); const changePassword = async () => { if (password.length < 8 || password !== confirm) { setNotice("Use a matching password of at least 8 characters."); return; } setSaving(true); try { const supabase = createClient(); const result = await supabase.auth.updateUser({ password }); if (result.error) throw result.error; const completion = await supabase.rpc("complete_password_change"); if (completion.error) throw completion.error; setPassword(""); setConfirm(""); setOpen(false); setNotice("Password changed successfully."); } catch (error) { setNotice(`Password change failed: ${getPssErrorDetails(error, "The password could not be changed.").message}`); } finally { setSaving(false); } }; return <><SectionHeader title="Security" detail="Account protection controls for the current client user." icon={LockKeyhole} /><div className="space-y-3 p-4 sm:p-5"><ActionRow icon={KeyRound} title="Password" detail="Change the password for this signed-in account" action="Change password" onClick={() => setOpen(true)} /><ActionRow icon={LockKeyhole} title="Two-factor authentication" detail="MFA activation is managed by a PSS administrator for this account" action="Contact admin" onClick={() => setNotice("Ask a PSS administrator to activate MFA for this account.")} /><ActionRow icon={CreditCard} title="Active sessions" detail="Session revocation is managed by Supabase Auth administration" action="Contact admin" onClick={() => setNotice("Ask a PSS administrator to revoke active sessions.")} /></div>{open && <div className="fixed inset-0 z-50 grid place-items-center bg-background/70 p-4" onClick={() => setOpen(false)}><div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-5 shadow-xl" onClick={(event) => event.stopPropagation()}><h2 className="text-base font-semibold">Change password</h2><input required minLength={8} type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="New password (at least 8 characters)" className={input} /><input required minLength={8} type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} placeholder="Confirm new password" className={input} /><div className="flex justify-end gap-2"><button type="button" className={button} onClick={() => setOpen(false)}>Cancel</button><button type="button" disabled={saving} className="h-9 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground disabled:opacity-50" onClick={() => void changePassword()}>{saving ? "Saving…" : "Change password"}</button></div></div></div>}</>; }
+function Security({ setNotice }: { setNotice: (value: string) => void }) {
+  const [identity, setIdentity] = useState<{ userId: string; sessionId: string } | null>(null);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [saving, setSaving] = useState(false);
+  const opening = useRef(false);
+  const sending = useRef(false);
+
+  const close = () => {
+    if (sending.current) return;
+    setPassword(""); setConfirm(""); setIdentity(null);
+  };
+  const open = async () => {
+    if (opening.current || sending.current) return;
+    opening.current = true;
+    try {
+      const verified = await createClient().auth.getClaims();
+      const claims = verified.data?.claims;
+      if (verified.error || !claims?.sub || typeof claims.session_id !== "string" || !claims.session_id) throw new Error("Session unavailable");
+      setPassword(""); setConfirm("");
+      setIdentity({ userId: claims.sub, sessionId: claims.session_id });
+      setNotice("");
+    } catch { setNotice("Your session could not be verified. Sign in again before changing your password."); }
+    finally { opening.current = false; }
+  };
+
+  const changePassword = async () => {
+    if (!identity || sending.current) return;
+    if (password.length < 8 || password !== confirm) { setNotice("Use a matching password of at least 8 characters."); return; }
+    sending.current = true; setSaving(true);
+    let closeAfter = false;
+    try {
+      const response = await fetch("/api/auth/change-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password, expected_user_id: identity.userId, expected_session_id: identity.sessionId }), cache: "no-store", signal: AbortSignal.timeout(45000) });
+      const result = await response.json().catch(() => null) as { ok?: boolean; password_changed?: boolean | null; setup_complete?: boolean; user_id?: string; error?: string } | null;
+      if (response.ok && result?.ok === true && result.password_changed === true && result.setup_complete === true && result.user_id === identity.userId) {
+        closeAfter = true; setNotice("Password changed successfully.");
+      } else if (response.status === 409 && result?.ok === false && result.password_changed === true && result.setup_complete === false) {
+        closeAfter = true; setNotice("Your password was updated, but PSS could not confirm workspace setup. Contact support before another change.");
+      } else if (!result || result.password_changed === null || response.ok || response.status >= 500) {
+        closeAfter = true; setNotice("The password change could not be confirmed. Try signing in with the new password before another change.");
+      } else {
+        if ([401, 409].includes(response.status)) closeAfter = true;
+        setNotice(typeof result.error === "string" ? result.error : "The password was not changed. Please try again.");
+      }
+    } catch {
+      closeAfter = true; setNotice("The password change could not be confirmed. Try signing in with the new password before another change.");
+    } finally {
+      sending.current = false; setSaving(false);
+      if (closeAfter) close();
+    }
+  };
+
+  return <><SectionHeader title="Security" detail="Account protection controls for the current client user." icon={LockKeyhole} /><div className="space-y-3 p-4 sm:p-5"><ActionRow icon={KeyRound} title="Password" detail="Change the password for this signed-in account" action="Change password" onClick={() => void open()} /><ActionRow icon={LockKeyhole} title="Two-factor authentication" detail="MFA activation is managed by a PSS administrator for this account" action="Contact admin" onClick={() => setNotice("Ask a PSS administrator to activate MFA for this account.")} /><ActionRow icon={CreditCard} title="Active sessions" detail="Session revocation is managed by Supabase Auth administration" action="Contact admin" onClick={() => setNotice("Ask a PSS administrator to revoke active sessions.")} /></div>{identity && <div className="fixed inset-0 z-50 grid place-items-center bg-background/70 p-4" onClick={close}><div role="dialog" aria-modal="true" aria-label="Change password" className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-5 shadow-xl" onClick={(event) => event.stopPropagation()}><h2 className="text-base font-semibold">Change password</h2><input disabled={saving} required minLength={8} type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="New password (at least 8 characters)" className={input} /><input disabled={saving} required minLength={8} type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} placeholder="Confirm new password" className={input} /><div className="flex justify-end gap-2"><button type="button" disabled={saving} className={button} onClick={close}>Cancel</button><button type="button" disabled={saving} className="h-9 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground disabled:opacity-50" onClick={() => void changePassword()}>{saving ? "Saving…" : "Change password"}</button></div></div></div>}</>;
+}
 function Billing({ settings, update, save }: { settings: SettingsState; update: <K extends keyof SettingsState>(key: K, value: SettingsState[K]) => void; save: () => void }) { return <><SectionHeader title="Wallet & billing preferences" detail="Choose how finance-related account events reach you." icon={WalletCards} /><div className="space-y-5 p-4 sm:p-5"><SettingGroup label="Low balance alert" detail="Show a notification when the wallet falls below this amount."><div className="max-w-xs"><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">₹</span><input className={cn(input, "pl-8")} inputMode="numeric" value={settings.lowBalance} onChange={(event) => update("lowBalance", event.target.value)} /></div></div></SettingGroup><SettingGroup label="Billing email" detail="Used for invoice and COD remittance notifications."><input className={input} type="email" value={settings.billingEmail} onChange={(event) => update("billingEmail", event.target.value)} /></SettingGroup><SaveBar save={save} /></div></>; }
 function Integrations() {
   const [providers, setProviders] = useState<Record<string, ProviderState>>({});
