@@ -199,7 +199,7 @@ function mapShipment(row: Record<string, unknown>): Shipment {
   const referenceLabel = lrNumber ? "LRN" : masterAwb ? "Master AWB" : pickupReference ? "PUR" : legacyReference ? "Provider reference" : identity.displayLabel;
   const createdAt = String(row.created_at ?? "");
   const rawEvents = Array.isArray(row.tracking_events) ? row.tracking_events as Array<Record<string, unknown>> : [];
-  const providerEvents = rawEvents.filter((event) => /^(provider|webhook):delhivery$/i.test(String(event.source ?? event.created_by_user_id ?? "").trim()));
+  const providerEvents = rawEvents.filter((event) => (String(row.provider ?? "").toLowerCase() === "trackon" ? /^provider:trackon$/i : /^(provider|webhook):delhivery$/i).test(String(event.source ?? event.created_by_user_id ?? "").trim()));
   const events = (providerEvents.length ? providerEvents : rawEvents).map((event) => ({
     title: customerEventTitle(event.status, event.description),
     description: customerEventDescription(event.status, event.description),
@@ -272,9 +272,9 @@ function SectionHeader({ icon, title, open, onClick }: { icon: React.ReactNode; 
   return <button type="button" onClick={onClick} aria-expanded={open} className="flex w-full items-center justify-between gap-3 px-4 py-4 text-left transition hover:bg-slate-50 sm:px-5"><span className="flex items-center gap-2 text-sm font-semibold text-slate-900">{icon}{title}</span>{open ? <ChevronUp className="size-4 text-slate-500" /> : <ChevronDown className="size-4 text-slate-500" />}</button>;
 }
 
-function ShipmentActions({ onNotice, onInvoice, onPod, onLr, labelMenu }: { onNotice: (message: string) => void; onInvoice: () => void; onPod: () => void; onLr: () => void; labelMenu: React.ReactNode }) {
+function ShipmentActions({ onNotice, onInvoice, onPod, onLr, labelMenu, carrierDocumentsAvailable = true }: { onNotice: (message: string) => void; onInvoice: () => void; onPod: () => void; onLr: () => void; labelMenu: React.ReactNode; carrierDocumentsAvailable?: boolean }) {
   const actionClass = "inline-flex h-10 items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50";
-  return <div className="grid grid-cols-6 gap-2 sm:grid-cols-5"><button type="button" onClick={() => onNotice("Raise ticket is available through the PSS support workflow.")} className={cn(actionClass, "col-span-2 sm:col-span-1")}><LifeBuoy className="size-3.5" />Raise ticket</button><button type="button" onClick={onLr} className={cn(actionClass, "col-span-2 sm:col-span-1")}><Download className="size-3.5" />Download WayBill</button><button type="button" onClick={onPod} className={cn(actionClass, "col-span-2 sm:col-span-1")}><FileCheck2 className="size-3.5" />POD</button><button type="button" onClick={onInvoice} className={cn(actionClass, "col-span-2 col-start-2 sm:col-start-auto sm:col-span-1")}><ReceiptText className="size-3.5" />Invoice</button><div className="col-span-2 col-start-4 sm:col-start-auto sm:col-span-1">{labelMenu}</div></div>;
+  return <div className="grid grid-cols-6 gap-2 sm:grid-cols-5"><button type="button" onClick={() => onNotice("Raise ticket is available through the PSS support workflow.")} className={cn(actionClass, "col-span-2 sm:col-span-1")}><LifeBuoy className="size-3.5" />Raise ticket</button>{carrierDocumentsAvailable && <><button type="button" onClick={onLr} className={cn(actionClass, "col-span-2 sm:col-span-1")}><Download className="size-3.5" />Download WayBill</button><button type="button" onClick={onPod} className={cn(actionClass, "col-span-2 sm:col-span-1")}><FileCheck2 className="size-3.5" />POD</button></>}<button type="button" onClick={onInvoice} className={cn(actionClass, "col-span-2 col-start-2 sm:col-start-auto sm:col-span-1")}><ReceiptText className="size-3.5" />Invoice</button>{carrierDocumentsAvailable ? <div className="col-span-2 col-start-4 sm:col-start-auto sm:col-span-1">{labelMenu}</div> : <p className="col-span-full text-xs text-slate-500">Trackon carrier documents are not enabled in the panel. Use its portal or contact support.</p>}</div>;
 }
 
 function TrackingTimeline({ shipment, scanOpen, setScanOpen }: { shipment: Shipment; scanOpen: boolean; setScanOpen: (value: boolean) => void }) {
@@ -404,9 +404,10 @@ export default function DelhiveryTrackingPane() {
 
   const refreshTracking = async (shipment: Shipment = selected as Shipment) => {
     if (!shipment) return;
-    const hasReference = Boolean(shipment.lrNumber || shipment.masterAwb || shipment.trackingNumber || shipment.providerReference);
+    const trackon = shipment.provider.toLowerCase() === "trackon";
+    const hasReference = trackon ? Boolean(shipment.trackingNumber || shipment.providerReference) : Boolean(shipment.lrNumber || shipment.masterAwb || shipment.trackingNumber || shipment.providerReference);
     if (!hasReference) {
-      setNotice("Live tracking is unavailable until Delhivery publishes an LR/AWB.");
+      setNotice(trackon ? "Live tracking is unavailable until a Trackon AWB is recorded." : "Live tracking is unavailable until Delhivery publishes an LR/AWB.");
       return;
     }
     setRefreshing(true); setNotice("");
@@ -416,7 +417,7 @@ export default function DelhiveryTrackingPane() {
       let refreshedShipment: Shipment | undefined;
       try {
         const detail = await pssApi<{ data?: Record<string, unknown> }>(`/v1/shipments/${encodeURIComponent(shipment.id)}`);
-        if (detail.data) refreshedShipment = mapShipment(detail.data);
+        if (detail.data && String(detail.data.id) === shipment.id) refreshedShipment = mapShipment(detail.data);
       } catch {
         // Tracking status can still be displayed if the follow-up record read fails.
       }
@@ -426,13 +427,13 @@ export default function DelhiveryTrackingPane() {
         return {
           ...(refreshedShipment ? { ...currentShipment, ...refreshedShipment } : currentShipment),
           events: events.length ? events : currentShipment.events,
-          status: latestEvent?.status ?? refreshedShipment?.status ?? currentShipment.status,
-          updatedAt: latestEvent?.eventTime ?? refreshedShipment?.updatedAt ?? currentShipment.updatedAt,
+          status: trackon ? refreshedShipment?.status ?? currentShipment.status : latestEvent?.status ?? refreshedShipment?.status ?? currentShipment.status,
+          updatedAt: trackon ? refreshedShipment?.updatedAt ?? currentShipment.updatedAt : latestEvent?.eventTime ?? refreshedShipment?.updatedAt ?? currentShipment.updatedAt,
         };
       }));
       const providerStatus = String(result.provider_status ?? "").toLowerCase();
-      const providerFailed = ["invalid_request", "error", "failed"].includes(providerStatus);
-      setNotice(providerFailed ? "Live tracking could not be loaded. Please try again." : "Live tracking loaded.");
+      const providerFailed = providerStatus !== "accepted";
+      setNotice(providerFailed ? "Showing stored tracking. Live courier refresh was not confirmed." : "Live tracking loaded.");
     } catch (error) { setNotice(getPssErrorDetails(error, "Live tracking could not be loaded.").message); } finally { setRefreshing(false); }
   };
 
@@ -570,7 +571,7 @@ export default function DelhiveryTrackingPane() {
       <TrackingTimeline shipment={selected} scanOpen={scanOpen} setScanOpen={setScanOpen} />
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm"><SectionHeader icon={<ReceiptText className="size-4 text-rose-600" />} title="Order summary" open={summaryOpen} onClick={() => setSummaryOpen(!summaryOpen)} />{summaryOpen && <div className="border-t border-slate-200 px-4 pb-4 sm:px-5"><div className="mt-4 rounded-lg bg-slate-50 p-3"><h3 className="mb-3 text-sm font-semibold">Box details</h3><div className="grid grid-cols-2 gap-4"><div><p className="text-xs text-slate-500">Box count</p><p className="mt-1 text-xs font-semibold">{selected.pieces}</p></div><div><p className="text-xs text-slate-500">Dimensions</p><p className="mt-1 text-xs font-semibold">{selected.dimensions}</p></div></div></div><div className="mt-4 space-y-1"><DetailRow label="Declared weight" value={selected.weight} />{selected.overrideWeight && <DetailRow label="Recorded adjustment" value={selected.overrideWeight} />}</div><div className="mt-4 rounded-lg bg-slate-50 p-3"><h3 className="mb-3 text-sm font-semibold">Invoice details</h3><DetailRow label="Payment mode" value={selected.paymentMode === "Not provided" ? "Prepaid" : selected.paymentMode} /><DetailRow label="Product description" value={selected.productDescription} /><DetailRow label="PO number" value="NIL" action={<button type="button" onClick={() => setNotice("PO editing is available from the shipment workflow.")} className="ml-1 text-blue-600">Add</button>} /><DetailRow label="PO expiry date" value="NIL" action={<button type="button" onClick={() => setNotice("PO expiry editing is available from the shipment workflow.")} className="ml-1 text-blue-600">Add</button>} /><DetailRow label="Invoices" value={invoiceDocumentsLoading ? "Loading…" : String(invoiceDocuments.length)} /><DetailRow label="Total invoice value" value={selected.invoiceValue} /><DetailRow label="E-way bills" value={selected.ewayBills} />{!invoiceDocumentsLoading && <div className="mt-3 border-t border-slate-200 pt-3"><p className="mb-2 text-xs font-medium text-slate-500">Uploaded invoice documents</p>{invoiceDocuments.length ? <ul className="space-y-2">{invoiceDocuments.map((invoice) => <li key={invoice.id} className="flex flex-wrap items-center justify-between gap-2"><span className="min-w-0 break-all text-xs text-slate-700">{invoice.original_filename}</span><button type="button" onClick={() => void downloadInvoiceDocument(invoice)} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"><Download className="size-3" />Download</button></li>)}</ul> : <p className="text-xs text-slate-500">No uploaded invoice documents are attached to this shipment.</p>}</div>}</div></div>}</section>
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm"><SectionHeader icon={<MapPin className="size-4 text-rose-600" />} title="Addresses" open={addressesOpen} onClick={() => setAddressesOpen(!addressesOpen)} />{addressesOpen && <div className="border-t border-slate-200 px-4 pb-4 sm:px-5"><div className="mt-4 grid gap-4 sm:grid-cols-2"><div><p className="text-xs text-slate-500">Pickup Address</p><p className="mt-1 text-sm font-semibold">{selected.consignor}</p><p className="text-xs text-slate-600">{selected.pickupAddress}</p></div><div><p className="text-xs text-slate-500">Delivery Address</p><p className="mt-1 text-sm font-semibold">{selected.consignee}</p><p className="text-xs text-slate-600">{fullAddress ? fullDeliveryAddress : fullDeliveryAddress.length > 44 ? `${fullDeliveryAddress.slice(0, 44)}…` : fullDeliveryAddress}</p>{fullDeliveryAddress.length > 44 && <button type="button" onClick={() => setFullAddress(!fullAddress)} className="mt-1 text-xs font-medium text-blue-600">{fullAddress ? "Show less" : "View Address"}</button>}</div></div></div>}</section>
-      <section aria-label="Shipment actions" className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><div className="mb-3 flex items-center gap-2"><div className="grid size-7 place-items-center rounded-md bg-rose-50 text-rose-600"><ReceiptText className="size-4" /></div><div><h2 className="text-sm font-semibold text-slate-900">Shipment actions</h2><p className="text-xs text-slate-500">Documents and support for this shipment</p></div></div><ShipmentActions onNotice={setNotice} onInvoice={showInvoice} onPod={() => void downloadPod()} onLr={() => void downloadLr()} labelMenu={<DelhiveryLabelMenu shipmentId={selected.id} reference={selected.reference} boxes={selected.pieces} onNotice={setNotice} compact={false} />} /></section>
+      <section aria-label="Shipment actions" className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><div className="mb-3 flex items-center gap-2"><div className="grid size-7 place-items-center rounded-md bg-rose-50 text-rose-600"><ReceiptText className="size-4" /></div><div><h2 className="text-sm font-semibold text-slate-900">Shipment actions</h2><p className="text-xs text-slate-500">Documents and support for this shipment</p></div></div><ShipmentActions carrierDocumentsAvailable={selected.provider.toLowerCase() !== "trackon"} onNotice={setNotice} onInvoice={showInvoice} onPod={() => void downloadPod()} onLr={() => void downloadLr()} labelMenu={<DelhiveryLabelMenu shipmentId={selected.id} reference={selected.reference} boxes={selected.pieces} onNotice={setNotice} compact={false} />} /></section>
     </main>
     {notice && <div role="status" className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 shadow-lg"><CheckCircle2 className="size-3.5 text-emerald-600" />{notice}<button type="button" aria-label="Dismiss notice" onClick={() => setNotice("")}><X className="size-3.5" /></button></div>}
     {copied && <div role="status" className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-slate-950 px-4 py-2 text-xs font-medium text-white">Copied</div>}
