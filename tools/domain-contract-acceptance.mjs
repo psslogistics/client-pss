@@ -54,7 +54,9 @@ assert.match(trackingSource, /dashboard\/weightReconciliation/);
 assert.match(trackingSource, /dashboard\/ndrExceptions/);
 assert.match(trackingSource, /dashboard\/returnShipments/);
 assert.match(supportSource, /Shipment support request/);
-assert.match(supportSource, /searchParams\.get\("reference"\)/);
+// The live support route uses the Next hook inline; its rendered deep-link
+// test also verifies trimming and replacement of the prior shipment reference.
+assert.match(supportSource, /useSearchParams\(\)\.get\("reference"\)\?\.trim\(\)/);
 assert.match(shipmentsSource, /supportTicketCreation\?reference=/);
 assert.doesNotMatch(shipmentsSource, /supportTicketCreation\?shipmentId=\$\{encodeURIComponent\(row\.id\)\}/);
 assert.match(dashboardSource, /clientActivityTitle/);

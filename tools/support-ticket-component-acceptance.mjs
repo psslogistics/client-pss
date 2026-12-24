@@ -182,8 +182,9 @@ try {
     }
     return page([message("m", "A")]);
   }, async () => { throw Error("Unexpected POST"); });
-  reference = "LR1"; await act(async () => view.update(render())); await flush(300);
+  reference = "  LR1  "; await act(async () => view.update(render())); await flush(300);
   assert.ok(has("Linked:") && has("LR1"));
+  assert.ok(requests.some(({ url }) => url.startsWith("/v1/shipments") && new URL(url, "https://fixture.invalid").searchParams.get("search") === "LR1"), "Deep-link whitespace must not alter the shipment lookup");
   reference = "LR2"; await act(async () => view.update(render())); await flush(300);
   assert.ok(has("Linked:") && has("LR2") && !has("LR1"));
   await unmount(); passed++;
