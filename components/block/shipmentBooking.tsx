@@ -1,6 +1,6 @@
 "use client";
 import { bulkBookingConfirmation, mergeBulkBookingRetries, runBulkBookingRows, summarizeBulkBookings, type BulkBookingOutcome, type BulkBookingRequest } from "@/lib/bulk-booking-outcomes";
-import { indexBulkBookingRows } from "@/lib/bulk-booking-rows";
+import { indexBulkBookingRows, parseBulkBoxGroups, type BulkBoxDimension } from "@/lib/bulk-booking-rows";
 import { parseBulkBookingCsv } from "@/lib/bulk-booking-csv";
 import { columnName } from "@/lib/xlsx";
 
@@ -22,9 +22,9 @@ import {
 } from "lucide-react";
 import Dropdown from "@/components/ui/dropdown";
 import ConfirmationToast, { type ConfirmationToastTone } from "@/components/ui/confirmationToast";
-import { getPssErrorDetails, pssApi } from "@/lib/pss-api";
+import { getPssErrorDetails, pssApi as requestPssApi } from "@/lib/pss-api";
 import { createClient } from "@/lib/supabase/client";
-import { readActiveClientVerificationCache, readClientVerificationCache, writeClientVerificationCache, type ClientVerificationStatus } from "@/lib/client-verification-cache";
+import { readClientVerificationCache, writeClientVerificationCache, type ClientVerificationStatus } from "@/lib/client-verification-cache";
 import { canonicalDelhiveryB2BAccountName, isActiveDelhiveryB2BAccount } from "@/lib/client-pricing-data";
 import { distinctWarehouseIds, pickupWarehouseBlock, readExactWarehouse, warehouseManagementHref, type WarehouseRow } from "@/lib/booking-warehouse";
 import { PincodeLocationHint, usePincodeLocation } from "@/components/ui/pincodeLocation";
@@ -41,6 +41,9 @@ type BulkShipment = {
   boxLengthCm: string;
   boxWidthCm: string;
   boxHeightCm: string;
+  boxGroups: string;
+  dimensions: BulkBoxDimension[];
+  invoiceNumber: string;
   from: string;
   to: string;
   consignor: string;
@@ -76,7 +79,7 @@ type ChallanData = { number: string; date: string; seller: string; buyer: string
 type ShipmentDetails = { description: string; weight: string; pieces: string; value: string };
 type BoxDimension = { length: string; width: string; height: string; boxCount: string };
 type PreparedInvoice = { key: string; name: string; content_type: string; body_base64: string; object_key?: string };
-type PssQuote = { quote_id: string; total: number; subtotal: number; gst: number; chargeableWeightKg: number; lane: string; pricing_matrix_fallback?: boolean; pricing_matrix_scope?: string; lines: Array<{ code: string; label: string; amount: number; marker?: "*" }> };
+type PssQuote = { quote_id: string; provider_account_id?: string; total: number; subtotal: number; gst: number; chargeableWeightKg: number; lane: string; pricing_matrix_fallback?: boolean; pricing_matrix_scope?: string; lines: Array<{ code: string; label: string; amount: number; marker?: "*" }> };
 const emptyAddress: Address = { line: "", city: "", state: "", pincode: "", country: "India" };
 const emptyContact: Contact = { name: "", phone: "", email: "" };
 const cleanSavedAddressLine = (value: unknown) => String(value ?? "").trim().replace(/^,?\s*\d{10}\s*,\s*/u, "").replace(/^,\s*/u, "").trim();
@@ -110,20 +113,18 @@ const allCouriers = [
   { id: "delhivery", provider: "delhivery", name: "DELHIVERY", service: "PSS rate card applied at booking", eta: "", rate: "PSS pricing", confidence: 0, accountName: "", accountCode: "other", accountId: "", health: "unknown", lastError: "", accent: "bg-violet-500/10 text-violet-600" },
 ];
 const EWAY_THRESHOLD = 50000;
-const bulkHeaders = ["from", "to", "origin_city", "origin_state", "origin_pincode", "destination_city", "destination_state", "destination_pincode", "consignor", "consignee", "consignor_phone", "consignee_phone", "description", "weight_kg", "pieces", "shipment_value", "invoice_available", "payment_mode", "cod_amount", "eway_bill_available", "dc_number", "dc_date", "dc_seller", "dc_buyer", "dc_value", "dc_reason", "box_length_cm", "box_width_cm", "box_height_cm"];
+const bulkHeaders = ["from", "to", "origin_city", "origin_state", "origin_pincode", "destination_city", "destination_state", "destination_pincode", "consignor", "consignee", "consignor_phone", "consignee_phone", "description", "weight_kg", "pieces", "shipment_value", "invoice_available", "payment_mode", "cod_amount", "eway_bill_available", "dc_number", "dc_date", "dc_seller", "dc_buyer", "dc_value", "dc_reason", "box_length_cm", "box_width_cm", "box_height_cm", "invoice_number", "box_groups"];
 
 function bulkPackageFields(row: BulkShipment) {
   const pieces = Number(row.pieces);
-  const length = Number(row.boxLengthCm);
-  const width = Number(row.boxWidthCm);
-  const height = Number(row.boxHeightCm);
-  const dimensions = row.boxLengthCm ? [{ length, width, height, quantity: pieces }] : [];
-  return { pieces, dimensions, volumetric_weight_kg: length * width * height * pieces / 5000 };
+  const dimensions = row.dimensions;
+  return { pieces, dimensions, volumetric_weight_kg: dimensions.reduce((sum, item) => sum + item.length * item.width * item.height * item.quantity / 5000, 0) };
 }
 
-function bulkCommercialFields(row: BulkShipment, warehouseId: string) {
+function bulkCommercialFields(row: BulkShipment) {
   return {
-    warehouse_id: warehouseId || undefined,
+    // Bulk rows have their own consignor address. The Worker resolves its pickup
+    // facility from that exact address; do not reuse the unrelated single-form warehouse.
     payment_mode: row.paymentMode,
     cod_amount: row.paymentMode === "COD" ? Number(row.codAmount) : undefined,
   };
@@ -137,11 +138,12 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
     const destinationPincode = get("destination_pincode");
     const paymentMode = get("payment_mode").toLowerCase() === "cod" ? "COD" : "Prepaid";
     const sizes = ["box_length_cm", "box_width_cm", "box_height_cm"].map(get);
+    const boxes = parseBulkBoxGroups(get("box_groups"), sizes, Number(get("pieces")));
     const invoiceValue = get("invoice_available").toLowerCase();
     const paymentValue = get("payment_mode").toLowerCase();
     const errors = [
       ...(duplicateOf ? [`Same shipment details as row ${duplicateOf}. This row was not selected for booking.`] : []),
-      ...(sizes.some(Boolean) && !sizes.every(size => Number.isFinite(Number(size)) && Number(size) > 0) ? ["Enter all three box dimensions in cm or leave them all blank"] : []),
+      ...(boxes.error ? [boxes.error] : []),
       ...(!from ? ["From address is missing"] : []),
       ...(!to ? ["To address is missing"] : []),
       ...(!get("origin_city") ? ["Origin city is missing"] : []),
@@ -163,7 +165,7 @@ const makeBulkRows = (rows: string[][]): BulkShipment[] => {
       ...(paymentValue === "cod" && (!Number.isFinite(Number(get("cod_amount"))) || Number(get("cod_amount")) <= 0) ? ["COD amount must be greater than 0"] : []),
       ...(Number(get("shipment_value")) >= EWAY_THRESHOLD ? ["This value requires an E-Way Bill number and file; bulk upload cannot attach those documents. Book this shipment individually."] : []),
     ];
-    return { id: `bulk-${sourceRow - 1}`, sourceRow, boxLengthCm: sizes[0], boxWidthCm: sizes[1], boxHeightCm: sizes[2], from, to, consignor: get("consignor"), consignee: get("consignee"), consignorPhone: normalizePhone(get("consignor_phone")), consigneePhone: normalizePhone(get("consignee_phone")), description: get("description"), weight: get("weight_kg"), pieces: get("pieces"), shipmentValue: get("shipment_value"), originPincode: get("origin_pincode"), destinationPincode, originCity: get("origin_city"), originState: get("origin_state"), destinationCity: get("destination_city"), destinationState: get("destination_state"), invoiceAvailable: invoiceValue === "yes", invoice: null, courier: "delhivery", paymentMode, codAmount: get("cod_amount"), dcNumber: get("dc_number"), dcDate: get("dc_date"), dcSeller: get("dc_seller"), dcBuyer: get("dc_buyer"), dcValue: get("dc_value"), dcReason: get("dc_reason"), ewayBill: null, ewayBillAvailable: get("eway_bill_available").toLowerCase() === "yes", errors };
+    return { id: `bulk-${sourceRow - 1}`, sourceRow, boxLengthCm: sizes[0], boxWidthCm: sizes[1], boxHeightCm: sizes[2], boxGroups: get("box_groups"), dimensions: boxes.dimensions, invoiceNumber: get("invoice_number"), from, to, consignor: get("consignor"), consignee: get("consignee"), consignorPhone: normalizePhone(get("consignor_phone")), consigneePhone: normalizePhone(get("consignee_phone")), description: get("description"), weight: get("weight_kg"), pieces: get("pieces"), shipmentValue: get("shipment_value"), originPincode: get("origin_pincode"), destinationPincode, originCity: get("origin_city"), originState: get("origin_state"), destinationCity: get("destination_city"), destinationState: get("destination_state"), invoiceAvailable: invoiceValue === "yes", invoice: null, courier: "", paymentMode, codAmount: get("cod_amount"), dcNumber: get("dc_number"), dcDate: get("dc_date"), dcSeller: get("dc_seller"), dcBuyer: get("dc_buyer"), dcValue: get("dc_value"), dcReason: get("dc_reason"), ewayBill: null, ewayBillAvailable: get("eway_bill_available").toLowerCase() === "yes", errors };
   });
 };
 
@@ -172,7 +174,15 @@ const downloadText = (name: string, content: string, type = "text/plain") => {
   const link = document.createElement("a"); link.href = url; link.download = name; link.click(); URL.revokeObjectURL(url);
 };
 const documentContentType = (file: File) => { if (["application/pdf", "image/jpeg", "image/png"].includes(file.type)) return file.type; const name = file.name.toLowerCase(); if (name.endsWith(".pdf")) return "application/pdf"; if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg"; if (name.endsWith(".png")) return "image/png"; return null; };
-const isAllowedDocument = (file: File | undefined) => Boolean(file && file.size <= 10 * 1024 * 1024 && documentContentType(file));
+const isAllowedDocument = (file: File | undefined) => Boolean(file && file.size > 0 && file.size <= 10 * 1024 * 1024 && file.name.length <= 200 && documentContentType(file));
+const documentHasSignature = async (file: File) => {
+  const bytes = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  const contentType = documentContentType(file);
+  if (contentType === "application/pdf") return bytes.length >= 5 && [37, 80, 68, 70, 45].every((value, index) => bytes[index] === value);
+  if (contentType === "image/jpeg") return bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
+  if (contentType === "image/png") return bytes.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((value, index) => bytes[index] === value);
+  return false;
+};
 const invoiceFileKey = (file: File) => `${file.name}:${file.size}:${file.lastModified}`;
 
 const loadLogo = () => new Promise<HTMLImageElement>((resolve, reject) => { const image = new Image(); image.onload = () => resolve(image); image.onerror = reject; image.src = "/pss-logo.png"; });
@@ -188,7 +198,7 @@ const pdfFromJpegs = (pages: { bytes: Uint8Array; width: number; height: number 
   const chunks = [pdfAscii("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n")]; const offsets: number[] = [0]; let length = chunks[0].length; objects.forEach((object, index) => { offsets.push(length); const chunk = concatBytes([pdfAscii(`${index + 1} 0 obj\n`), object, pdfAscii("\nendobj\n")]); chunks.push(chunk); length += chunk.length; }); const xrefOffset = length; const xref = [pdfAscii(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`), ...offsets.slice(1).map((offset) => pdfAscii(`${String(offset).padStart(10, "0")} 00000 n \n`)), pdfAscii(`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`)]; return concatBytes([...chunks, ...xref]);
 };
 const createChallanPdf = async (challans: ChallanData[]) => {
-  const logo = await loadLogo(); const pages = challans.map((challan) => { const canvas = document.createElement("canvas"); canvas.width = 1275; canvas.height = 1650; const ctx = canvas.getContext("2d"); if (!ctx) throw new Error("Canvas unavailable"); const navy = "#172033"; const blue = "#2563eb"; const grey = "#64748b"; const line = "#d7dee8"; const senderCompany = challan.seller || challan.from || "Sender company"; const clientCompany = challan.buyer || challan.to || "Client company"; const text = (value: string, x: number, y: number, size = 22, color = navy, weight = "400") => { ctx.font = `${weight} ${size}px Arial`; ctx.fillStyle = color; ctx.fillText(value || "-", x, y); }; const wrap = (value: string, x: number, y: number, max: number, size = 20) => { const words = (value || "-").split(" "); let current = ""; words.forEach((word) => { const next = current ? `${current} ${word}` : word; if (ctx.measureText(next).width > max && current) { text(current, x, y, size); y += size + 8; current = word; } else current = next; }); text(current, x, y, size); }; ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, canvas.width, canvas.height); ctx.drawImage(logo, 60, 45, 250, 125); ctx.strokeStyle = line; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(60, 190); ctx.lineTo(1215, 190); ctx.stroke(); text("DELIVERY CHALLAN", 390, 135, 34, navy, "700"); text("Original for recipient", 930, 135, 16, grey, "400"); text("Challan no.", 790, 230, 17, grey, "700"); text(challan.number || "DC-UNASSIGNED", 965, 230, 20, navy, "700"); text("Date", 790, 265, 17, grey, "700"); text(challan.date || new Date().toISOString().slice(0, 10), 965, 265, 20, navy, "700"); ctx.fillStyle = "#f3f6fa"; ctx.fillRect(60, 315, 1155, 52); text("CONSIGNOR", 85, 348, 16, blue, "700"); text("CONSIGNEE", 655, 348, 16, blue, "700"); ctx.strokeStyle = line; ctx.strokeRect(60, 315, 1155, 205); ctx.beginPath(); ctx.moveTo(635, 315); ctx.lineTo(635, 520); ctx.stroke(); text(senderCompany, 85, 395, 22, navy, "700"); wrap(challan.from || "Address not provided", 85, 430, 490, 18); text(clientCompany, 655, 395, 22, navy, "700"); wrap(challan.to || "Address not provided", 655, 430, 490, 18); text("Shipment details", 60, 580, 22, navy, "700"); ctx.fillStyle = "#f3f6fa"; ctx.fillRect(60, 610, 1155, 48); text("Description", 85, 641, 16, grey, "700"); text("Payment", 640, 641, 16, grey, "700"); text("Value", 980, 641, 16, grey, "700"); ctx.strokeStyle = line; ctx.strokeRect(60, 610, 1155, 170); ctx.beginPath(); ctx.moveTo(625, 610); ctx.lineTo(625, 780); ctx.moveTo(950, 610); ctx.lineTo(950, 780); ctx.stroke(); text(challan.reason || "Shipment without invoice", 85, 710, 20, navy, "700"); text(challan.paymentMode || "Prepaid", 640, 710, 20, navy, "700"); text(challan.paymentMode === "COD" ? `COD ₹${challan.codAmount || "-"}` : `₹${challan.value || "-"}`, 980, 710, 20, navy, "700"); text("Transport note", 60, 850, 22, navy, "700"); ctx.fillStyle = "#f8fafc"; ctx.fillRect(60, 880, 1155, 100); wrap("This delivery challan is issued for the movement of goods and is not a tax invoice. The carrier may request supporting documentation at handover.", 85, 920, 1080, 18); text("Documentation", 60, 1050, 22, navy, "700"); text(challan.invoice ? `Invoice attached: ${challan.invoice}` : "No invoice supplied - Delivery Challan generated for transport", 85, 1090, 19, grey); text("Declaration", 60, 1190, 22, navy, "700"); wrap("I confirm that the information provided above is accurate and that the shipment is being tendered for lawful transport.", 85, 1230, 1080, 18); text("DIGITALLY SIGNED", 85, 1340, 16, blue, "700"); text("PSS Logistics document workflow", 85, 1368, 15, grey); ctx.strokeStyle = line; ctx.beginPath(); ctx.moveTo(85, 1440); ctx.lineTo(410, 1440); ctx.moveTo(865, 1440); ctx.lineTo(1190, 1440); ctx.stroke(); text(senderCompany, 85, 1475, 17, navy, "700"); text("Sender / consignor company", 85, 1502, 15, grey); text(clientCompany, 865, 1475, 17, navy, "700"); text("Client / consignee company", 865, 1502, 15, grey); ctx.globalAlpha = 0.12; ctx.drawImage(logo, 965, 1530, 190, 95); ctx.globalAlpha = 1; text("PSS Logistics · Direct to every direction", 60, 1630, 15, grey); return { bytes: jpegBytes(canvas.toDataURL("image/jpeg", 0.92)), width: canvas.width, height: canvas.height }; }); const pdf = pdfFromJpegs(pages); downloadBinary(challans.length > 1 ? "pss-delivery-challans.pdf" : `${challans[0]?.number || "delivery-challan"}.pdf`, pdf, "application/pdf"); };
+  const logo = await loadLogo(); const pages = challans.map((challan) => { const canvas = document.createElement("canvas"); canvas.width = 1275; canvas.height = 1650; const ctx = canvas.getContext("2d"); if (!ctx) throw new Error("Canvas unavailable"); const navy = "#172033"; const blue = "#2563eb"; const grey = "#64748b"; const line = "#d7dee8"; const senderCompany = challan.seller || challan.from || "Sender company"; const clientCompany = challan.buyer || challan.to || "Client company"; const text = (value: string, x: number, y: number, size = 22, color = navy, weight = "400") => { ctx.font = `${weight} ${size}px Arial`; ctx.fillStyle = color; ctx.fillText(value || "-", x, y); }; const wrap = (value: string, x: number, y: number, max: number, size = 20) => { const words = (value || "-").split(" "); let current = ""; words.forEach((word) => { const next = current ? `${current} ${word}` : word; if (ctx.measureText(next).width > max && current) { text(current, x, y, size); y += size + 8; current = word; } else current = next; }); text(current, x, y, size); }; ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, canvas.width, canvas.height); ctx.drawImage(logo, 60, 45, 250, 125); ctx.strokeStyle = line; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(60, 190); ctx.lineTo(1215, 190); ctx.stroke(); text("DELIVERY CHALLAN", 390, 135, 34, navy, "700"); text("Original for recipient", 930, 135, 16, grey, "400"); text("Challan no.", 790, 230, 17, grey, "700"); text(challan.number || "DC-UNASSIGNED", 965, 230, 20, navy, "700"); text("Date", 790, 265, 17, grey, "700"); text(challan.date || new Date().toISOString().slice(0, 10), 965, 265, 20, navy, "700"); ctx.fillStyle = "#f3f6fa"; ctx.fillRect(60, 315, 1155, 52); text("CONSIGNOR", 85, 348, 16, blue, "700"); text("CONSIGNEE", 655, 348, 16, blue, "700"); ctx.strokeStyle = line; ctx.strokeRect(60, 315, 1155, 205); ctx.beginPath(); ctx.moveTo(635, 315); ctx.lineTo(635, 520); ctx.stroke(); text(senderCompany, 85, 395, 22, navy, "700"); wrap(challan.from || "Address not provided", 85, 430, 490, 18); text(clientCompany, 655, 395, 22, navy, "700"); wrap(challan.to || "Address not provided", 655, 430, 490, 18); text("Shipment details", 60, 580, 22, navy, "700"); ctx.fillStyle = "#f3f6fa"; ctx.fillRect(60, 610, 1155, 48); text("Description", 85, 641, 16, grey, "700"); text("Payment", 640, 641, 16, grey, "700"); text("Value", 980, 641, 16, grey, "700"); ctx.strokeStyle = line; ctx.strokeRect(60, 610, 1155, 170); ctx.beginPath(); ctx.moveTo(625, 610); ctx.lineTo(625, 780); ctx.moveTo(950, 610); ctx.lineTo(950, 780); ctx.stroke(); text(challan.reason || "Shipment without invoice", 85, 710, 20, navy, "700"); text(challan.paymentMode || "Prepaid", 640, 710, 20, navy, "700"); text(challan.paymentMode === "COD" ? `COD ₹${challan.codAmount || "-"}` : `₹${challan.value || "-"}`, 980, 710, 20, navy, "700"); text("Transport note", 60, 850, 22, navy, "700"); ctx.fillStyle = "#f8fafc"; ctx.fillRect(60, 880, 1155, 100); wrap("This delivery challan is issued for the movement of goods and is not a tax invoice. The carrier may request supporting documentation at handover.", 85, 920, 1080, 18); text("Documentation", 60, 1050, 22, navy, "700"); text(challan.invoice ? `Invoice attached: ${challan.invoice}` : "No invoice supplied - Delivery Challan generated for transport", 85, 1090, 19, grey); text("Declaration", 60, 1190, 22, navy, "700"); wrap("I confirm that the information provided above is accurate and that the shipment is being tendered for lawful transport.", 85, 1230, 1080, 18); text("GENERATED DOCUMENT – UNSIGNED", 85, 1340, 16, blue, "700"); text("PSS Logistics document workflow", 85, 1368, 15, grey); ctx.strokeStyle = line; ctx.beginPath(); ctx.moveTo(85, 1440); ctx.lineTo(410, 1440); ctx.moveTo(865, 1440); ctx.lineTo(1190, 1440); ctx.stroke(); text(senderCompany, 85, 1475, 17, navy, "700"); text("Sender / consignor company", 85, 1502, 15, grey); text(clientCompany, 865, 1475, 17, navy, "700"); text("Client / consignee company", 865, 1502, 15, grey); ctx.globalAlpha = 0.12; ctx.drawImage(logo, 965, 1530, 190, 95); ctx.globalAlpha = 1; text("PSS Logistics · Direct to every direction", 60, 1630, 15, grey); return { bytes: jpegBytes(canvas.toDataURL("image/jpeg", 0.92)), width: canvas.width, height: canvas.height }; }); const pdf = pdfFromJpegs(pages); downloadBinary(challans.length > 1 ? "pss-delivery-challans.pdf" : `${challans[0]?.number || "delivery-challan"}.pdf`, pdf, "application/pdf"); };
 
 const downloadBinary = (name: string, bytes: Uint8Array, type: string) => {
   const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type }));
@@ -282,6 +292,33 @@ function BulkPincodeField({ label, value, onChange }: { label: string; value: st
 }
 
 export default function ShipmentBooking() {
+  const [actor, setActor] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    let current = true, eventSeen = false;
+    const auth = createClient().auth;
+    const { data: subscription } = auth.onAuthStateChange((_event, session) => {
+      eventSeen = true;
+      if (current) setActor(session?.user.id ?? null);
+    });
+    void auth.getSession().then(({ data }) => {
+      if (current && !eventSeen) setActor(data.session?.user.id ?? null);
+    }).catch(() => { if (current && !eventSeen) setActor(null); });
+    return () => { current = false; subscription.subscription.unsubscribe(); };
+  }, []);
+  if (actor === undefined) return <p role="status" className="p-4 text-sm text-muted-foreground">Loading shipment booking…</p>;
+  if (!actor) return <p role="alert" className="p-4 text-sm text-destructive">Sign in again before booking a shipment.</p>;
+  return <ShipmentBookingWorkspace key={actor} actor={actor} />;
+}
+
+function ShipmentBookingWorkspace({ actor }: { actor: string }) {
+  const workspaceActive = useRef(true);
+  useEffect(() => { workspaceActive.current = true; return () => { workspaceActive.current = false; }; }, []);
+  const pssApi = useCallback(async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
+    if (!workspaceActive.current) throw new Error("Your account changed. Reopen booking before continuing.");
+    const result = await requestPssApi<T>(path, { ...init, expectedUserId: actor });
+    if (!workspaceActive.current) throw new Error("Your account changed. Reopen booking before continuing.");
+    return result;
+  }, [actor]);
   const [kycStatus, setKycStatus] = useState<ClientVerificationStatus | null>(null);
   const [pickup, setPickup] = useState<Address>(emptyAddress);
   const [delivery, setDelivery] = useState<Address>(emptyAddress);
@@ -369,11 +406,21 @@ export default function ShipmentBooking() {
   const [validatingBulkFile, setValidatingBulkFile] = useState(false);
   const [bulkNotice, setBulkNotice] = useState("");
   const [bulkBatchId, setBulkBatchId] = useState("");
+  const [bulkFileHash, setBulkFileHash] = useState("");
+  const attemptedBulkFiles = useRef(new Set<string>());
   const [bulkOutcomes, setBulkOutcomes] = useState<BulkBookingOutcome[]>([]);
   const bulkRun = useRef(false);
+  const bulkInvoiceVersion = useRef(new Map<string, number>());
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [bulkQuotes, setBulkQuotes] = useState<Record<string, PssQuote | null>>({});
   const [bulkQuoteLoading, setBulkQuoteLoading] = useState(false);
+  const [bulkQuoteRevision, setBulkQuoteRevision] = useState("");
+  const [bulkQuoteErrors, setBulkQuoteErrors] = useState<Record<string, string>>({});
+  const bulkRevision = JSON.stringify([couriers.map(c => c.id), bulkRows.filter(row => !row.errors.length).map(row => [row.id, row.courier, row.weight, row.pieces, row.dimensions, row.shipmentValue, row.originPincode, row.destinationPincode, row.originCity, row.originState, row.destinationCity, row.destinationState, row.paymentMode, row.codAmount])]);
+  const bulkQuoteFor = (row: BulkShipment) => bulkQuoteRevision === bulkRevision && bulkQuotes[row.id]?.provider_account_id === row.courier ? bulkQuotes[row.id] : null;
+  const bulkQuoteError = (row: BulkShipment) => bulkQuoteRevision === bulkRevision ? bulkQuoteErrors[row.id] : "";
+  const bulkReady = (row: BulkShipment) => Boolean(couriers.some(c => c.id === row.courier) && isAllowedDocument(row.invoice ?? undefined) && row.invoiceNumber.trim() && row.invoiceNumber.trim().length <= 25 && bulkQuoteFor(row)?.quote_id);
+
   const bulkFileRef = useRef<HTMLInputElement>(null);
   const pinRequestRef = useRef({ pickup: 0, delivery: 0 });
   const pinAbortRef = useRef<{ pickup?: AbortController; delivery?: AbortController }>({});
@@ -488,22 +535,15 @@ export default function ShipmentBooking() {
 
   useEffect(() => {
     let cancelled = false;
-    const supabase = createClient();
-    const activeCache = readActiveClientVerificationCache();
     void (async () => {
       await Promise.resolve();
       if (cancelled) return;
-      if (activeCache?.fresh) setKycStatus(activeCache.value);
-      const { data: { session } } = await supabase.auth.getSession();
-      const userId = session?.user.id;
-      const cached = userId ? readClientVerificationCache(userId) : null;
+      const userId = actor;
+      const cached = readClientVerificationCache(userId);
       if (cached && !cancelled) setKycStatus(cached.value);
       if (cached?.fresh) return;
-      // Never carry a cached approval across accounts. If auth rehydration
-      // resolves to a different account, clear the optimistic state first.
-      if (activeCache?.userId && activeCache.userId !== userId && !cancelled) setKycStatus(null);
       try {
-        const response = await pssApi<{ data: ClientVerificationStatus }>("/v1/kyc-status");
+        const response = await pssApi<{ data: ClientVerificationStatus }>("/v1/kyc-status", { cache: "no-store" });
         if (userId) writeClientVerificationCache(userId, response.data);
         if (!cancelled) setKycStatus(response.data);
       } catch {
@@ -694,14 +734,18 @@ export default function ShipmentBooking() {
     if (!showBulkReview || !bulkRows.length) {
       const resetTimer = window.setTimeout(() => {
         setBulkQuotes({});
+        setBulkQuoteRevision("");
+        setBulkQuoteErrors({});
         setBulkQuoteLoading(false);
       }, 0);
       return () => window.clearTimeout(resetTimer);
     }
-    const rows = bulkRows.filter((row) => !row.errors.length);
+    const rows = bulkRows.filter((row) => !row.errors.length && couriers.some(c => c.id === row.courier));
     if (!rows.length) {
       const resetTimer = window.setTimeout(() => {
         setBulkQuotes({});
+        setBulkQuoteRevision("");
+        setBulkQuoteErrors({});
         setBulkQuoteLoading(false);
       }, 0);
       return () => window.clearTimeout(resetTimer);
@@ -709,8 +753,9 @@ export default function ShipmentBooking() {
     let cancelled = false;
     const loadingTimer = window.setTimeout(() => setBulkQuoteLoading(true), 0);
     const quoteRows = async () => {
-      const results = await Promise.all(rows.map(async (row) => {
-        const courier = couriers.find((item) => item.id === row.courier) || couriers[0];
+      const results = await runBulkBookingRows(rows, async (row) => {
+        const courier = couriers.find((item) => item.id === row.courier);
+        if (!courier) return [row.id, null, "Select an assigned courier."] as const;
         try {
           const result = await pssApi<{ data: PssQuote }>("/v1/pricing/quotes", {
             method: "POST",
@@ -719,7 +764,7 @@ export default function ShipmentBooking() {
               account_code: courier?.accountCode || "other",
               actual_weight_kg: Number(row.weight) || 1,
               ...bulkPackageFields(row),
-              ...bulkCommercialFields(row, selectedSavedPickupId),
+              ...bulkCommercialFields(row),
               invoice_value: Number(row.shipmentValue) || 0,
               origin_pincode: row.originPincode,
               destination_pincode: row.destinationPincode,
@@ -729,18 +774,21 @@ export default function ShipmentBooking() {
               destination_state: row.destinationState,
             }),
           });
-          return [row.id, result.data] as const;
+          if (result.data?.provider_account_id !== courier.id) return [row.id, null, "This quote did not match the selected courier. Reselect the courier or contact PSS support."] as const;
+          if (!result.data?.quote_id?.trim() || !Number.isFinite(result.data.total) || result.data.total < 0) return [row.id, null, "A confirmed PSS price was unavailable. Reselect the courier and try again."] as const;
+          return [row.id, result.data, ""] as const;
         } catch {
-          return [row.id, null] as const;
+          return [row.id, null, "The PSS price could not be confirmed. Reselect the courier or contact PSS support."] as const;
         }
-      }));
-      if (!cancelled) setBulkQuotes(Object.fromEntries(results));
+      });
+      if (!cancelled && workspaceActive.current) { setBulkQuotes(Object.fromEntries(results.map(([id, quote]) => [id, quote]))); setBulkQuoteErrors(Object.fromEntries(results.map(([id, , message]) => [id, message]))); setBulkQuoteRevision(bulkRevision); }
     };
     void quoteRows().finally(() => {
+      window.clearTimeout(loadingTimer);
       if (!cancelled) setBulkQuoteLoading(false);
     });
     return () => { cancelled = true; window.clearTimeout(loadingTimer); };
-  }, [showBulkReview, bulkRows, accountPolicies, couriers, selectedSavedPickupId]);
+  }, [showBulkReview, bulkRevision]);
 
   useEffect(() => {
     const menu = document.querySelector('[role="listbox"]');
@@ -876,11 +924,15 @@ export default function ShipmentBooking() {
   };
 
   const parseBulkFile = async () => {
-    if (!bulkFile) { setBulkNotice("Choose a .csv or .xlsx file first"); return; }
+    if (!bulkFile || !workspaceActive.current || bulkRun.current) { setBulkNotice("Choose a .csv or .xlsx file first"); return; }
     const validation = ++fileValidationVersion.current;
     setValidatingBulkFile(true);
+    bulkInvoiceVersion.current.clear();
     setBulkRows([]);
     setBulkBatchId("");
+    setBulkFileHash("");
+    setBulkQuoteRevision("");
+    setBulkAssignCourier("");
     setBulkNotice("");
     const extension = bulkFile.name.toLowerCase().split(".").pop();
     try {
@@ -888,10 +940,15 @@ export default function ShipmentBooking() {
         setBulkNotice("Choose a .csv or .xlsx file.");
         return;
       }
+      const digest = await crypto.subtle.digest("SHA-256", await bulkFile.arrayBuffer());
+      const fingerprint = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+      if (fileValidationVersion.current !== validation || !workspaceActive.current) return;
+      if (attemptedBulkFiles.current.has(fingerprint)) { setBulkNotice("This exact file already had booking attempts in this workspace. Check All Shipments and upload a corrected file excluding confirmed and pending rows."); return; }
       const parsed = extension === "csv" ? makeBulkRows(parseBulkBookingCsv(await bulkFile.text())) : await parseXlsx(bulkFile);
       if (fileValidationVersion.current !== validation) return;
       if (!parsed.length) { setBulkNotice("No shipment rows found. Download the template and add at least one shipment."); return; }
       setBulkBatchId(crypto.randomUUID());
+      setBulkFileHash(fingerprint);
       setBulkRows(parsed);
       setBulkNotice(`${parsed.length} shipment row${parsed.length === 1 ? "" : "s"} ready for review`);
     } catch (error) {
@@ -903,9 +960,27 @@ export default function ShipmentBooking() {
     }
   };
 
+  const attachBulkInvoice = async (rowId: string, input: HTMLInputElement) => {
+    if (bulkRun.current || !workspaceActive.current) return;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    const batch = fileValidationVersion.current;
+    const version = (bulkInvoiceVersion.current.get(rowId) ?? 0) + 1;
+    bulkInvoiceVersion.current.set(rowId, version);
+    setBulkRows(current => current.map(row => row.id === rowId ? { ...row, invoice: null } : row));
+    setBulkNotice("");
+    try {
+      if (!isAllowedDocument(file) || !await documentHasSignature(file)) throw new Error("Select a non-empty valid PDF, JPG or PNG up to 10 MB.");
+      if (workspaceActive.current && batch === fileValidationVersion.current && bulkInvoiceVersion.current.get(rowId) === version) setBulkRows(current => current.map(row => row.id === rowId ? { ...row, invoice: file } : row));
+    } catch {
+      if (workspaceActive.current && batch === fileValidationVersion.current && bulkInvoiceVersion.current.get(rowId) === version) setBulkNotice("Select a non-empty valid PDF, JPG or PNG up to 10 MB. The invalid invoice was not attached.");
+    }
+  };
+
   const downloadFailedRows = () => {
     const failed = bulkRows.filter((row) => row.errors.length);
-    const lines = [[...bulkHeaders, "errors"].join(","), ...failed.map((row) => [row.from, row.to, row.originCity, row.originState, row.originPincode, row.destinationCity, row.destinationState, row.destinationPincode, row.consignor, row.consignee, row.consignorPhone, row.consigneePhone, row.description, row.weight, row.pieces, row.shipmentValue, row.invoiceAvailable ? "yes" : "no", row.paymentMode, row.codAmount, row.ewayBillAvailable || row.ewayBill ? "yes" : "no", row.dcNumber, row.dcDate, row.dcSeller, row.dcBuyer, row.dcValue, row.dcReason, row.boxLengthCm, row.boxWidthCm, row.boxHeightCm, row.errors.join(" | ")].map((value) => `"${value.replaceAll('"', '""')}"`).join(","))];
+    const lines = [[...bulkHeaders, "errors"].join(","), ...failed.map((row) => [row.from, row.to, row.originCity, row.originState, row.originPincode, row.destinationCity, row.destinationState, row.destinationPincode, row.consignor, row.consignee, row.consignorPhone, row.consigneePhone, row.description, row.weight, row.pieces, row.shipmentValue, row.invoiceAvailable ? "yes" : "no", row.paymentMode, row.codAmount, row.ewayBillAvailable || row.ewayBill ? "yes" : "no", row.dcNumber, row.dcDate, row.dcSeller, row.dcBuyer, row.dcValue, row.dcReason, row.boxLengthCm, row.boxWidthCm, row.boxHeightCm, row.invoiceNumber, row.boxGroups, row.errors.join(" | ")] .map((value) => `"${(/^[=+\-@\t\r]/.test(value.trimStart()) ? "'" + value : value).replaceAll('"', '""')}"`).join(","))];
     downloadText("pss-failed-shipments.csv", lines.join("\n"), "text/csv");
   };
 
@@ -915,12 +990,12 @@ export default function ShipmentBooking() {
   };
 
   const confirmSingle = async () => {
-    if (singleSubmitInFlight.current || singleSubmitting || !selectedCourier) return;
+    if (!workspaceActive.current || singleSubmitInFlight.current || singleSubmitting || !selectedCourier) return;
     if (kycStatus?.approved !== true) {
       setBookingNotice(kycStatus ? "Complete client verification before booking a shipment." : "Client verification is still loading. Please wait before booking.");
       return;
     }
-    const courier = couriers.find((item) => item.id === selectedCourier) || couriers[0];
+    const courier = couriers.find((item) => item.id === selectedCourier);
     if (!courier) {
       setBookingNotice("That courier is no longer available. Select an available courier and review its price.");
       return;
@@ -1197,12 +1272,14 @@ export default function ShipmentBooking() {
       return { sourceRow, status: bulkBookingConfirmation(result.data) };
     } catch (error) {
       const details = getPssErrorDetails(error, "The booking could not be saved.");
+      const payload = (error as { payload?: { data?: { id?: unknown }; error?: { code?: unknown } } } | null)?.payload;
+      if (typeof payload?.data?.id === "string" && payload.data.id.trim() && payload.error?.code === "PROVIDER_LR_TIMEOUT") return { sourceRow, status: "pending" };
       const reusable = ["network", "server", "auth"].includes(details.category) || details.providerCode === "BOOKING_IN_PROGRESS";
       return { sourceRow, status: "failed", message: details.message, requestId: details.requestId, retry: reusable ? attempt : undefined };
     }
   };
   const retryBulkRows = async () => {
-    if (bulkRun.current) return;
+    if (!workspaceActive.current || bulkRun.current || kycStatus?.approved !== true) return;
     const rows = bulkOutcomes.flatMap(row => row.status === "failed" && row.retry ? [{ sourceRow: row.sourceRow, attempt: row.retry }] : []);
     if (!rows.length) return;
     bulkRun.current = true;
@@ -1218,23 +1295,29 @@ export default function ShipmentBooking() {
   const confirmBulkProduction = async () => {
     const validRows = bulkRows.filter((row) => !row.errors.length);
     if (kycStatus?.approved !== true) { setBookingNotice(kycStatus ? "Complete client verification before booking shipments." : "Client verification is still loading. Please wait before booking."); return; }
-    if (bulkRun.current || bulkQuoteLoading || !validRows.length || validRows.some((row) => !bulkQuotes[row.id]?.quote_id || (row.invoiceAvailable && !row.invoice))) return;
+    if (!workspaceActive.current || bulkRun.current || bulkQuoteLoading || !bulkFileHash || !validRows.length || validRows.some(row => !bulkReady(row))) return;
     bulkRun.current = true;
     setBulkSubmitting(true);
     const batchId = bulkBatchId || crypto.randomUUID();
     setBulkBatchId(batchId);
+    attemptedBulkFiles.current.add(bulkFileHash);
     setBookingNotice("Saving bulk bookings securely…");
     try {
       const results = await runBulkBookingRows(validRows, async (row): Promise<BulkBookingOutcome> => {
         try {
-          const selectedCourier = couriers.find((courier) => courier.id === row.courier) || couriers[0];
+          const selectedCourier = couriers.find((courier) => courier.id === row.courier);
+          if (!workspaceActive.current || !selectedCourier || !bulkReady(row) || !row.invoice) return { sourceRow: row.sourceRow, status: "failed", message: "Review the assigned courier and invoice before retrying. No booking was submitted for this row." };
           let invoiceDocuments: Array<{ name: string; content_type: string; body_base64: string; invoice_number: string }> = [];
-          if (row.invoice) { const contentType = documentContentType(row.invoice); if (!contentType) throw new Error(`Unsupported invoice format: ${row.invoice.name}`); invoiceDocuments = [{ name: row.invoice.name, content_type: contentType, body_base64: await fileAsBase64(row.invoice), invoice_number: row.invoice.name }]; }
+          const invoiceNumber = row.invoiceNumber.trim();
+          const contentType = documentContentType(row.invoice);
+          if (!contentType) throw new Error("Unsupported invoice format");
+          invoiceDocuments = [{ name: row.invoice.name, content_type: contentType, body_base64: await fileAsBase64(row.invoice), invoice_number: invoiceNumber }];
           const attempt = {
             key: `${batchId}-${row.id}-shipment`,
             body: JSON.stringify({
               order_id: `${batchId}-${row.id}`,
-              invoice_reference: row.dcNumber || undefined,
+              invoice_reference: invoiceNumber,
+              invoice_number: invoiceNumber,
               ...bulkPackageFields(row),
               description: row.description || row.consignor || row.from,
               origin: row.from,
@@ -1246,9 +1329,9 @@ export default function ShipmentBooking() {
 
               declared_value: Number(row.shipmentValue) || 0,
               provider: "delhivery",
-              ...bulkCommercialFields(row, selectedSavedPickupId),
-              provider_account_id: selectedCourier?.accountId || undefined,
-              pricing_quote_id: bulkQuotes[row.id]?.quote_id,
+              ...bulkCommercialFields(row),
+              provider_account_id: selectedCourier.accountId,
+              pricing_quote_id: bulkQuoteFor(row)?.quote_id,
               invoice_documents: invoiceDocuments,
             }),
           };
@@ -1265,7 +1348,7 @@ export default function ShipmentBooking() {
       setBulkSubmitting(false);
     }
   };
-  const resetBooking = () => { pickupSelectionChanged.current = true; setAppointmentDelivery(false); setDeliveryService(""); setPickup(emptyAddress); setDelivery(emptyAddress); setPickupPerson(emptyContact); setDeliveryPerson(emptyContact); setSelectedSavedPickupId(""); setSelectedSavedConsigneeId(""); setSavedName(""); setSavedConsigneeName(""); setShipmentDetails({ description: "", weight: "", pieces: "", value: "" }); setInvoices([]); setPreparedInvoices([]); setInvoiceNumber(""); setOrderId(""); setBoxDimensions([{ length: "", width: "", height: "", boxCount: "" }]); setEwayBill(null); setPaymentMode("Prepaid"); setRiskType("owner"); setCodAmount(""); setSelectedCourier(null); setSingleAttemptId(""); setSingleSubmitting(false); setBookingPhase("idle"); setShowReview(false); setSingleCompleted(false); setSingleProviderPending(false); setWarehouseCheckNotice(""); setBookingAmount(null); setReviewQuote(null); setReviewQuoteError(""); setBookingNotice(""); setBookingDiagnostic(null); setNotice(""); setInvoicePromptOpen(false); };
+  const resetBooking = () => { pickupSelectionChanged.current = true; setAppointmentDelivery(false); setDeliveryService(""); setPickup(emptyAddress); setDelivery(emptyAddress); setPickupPerson(emptyContact); setDeliveryPerson(emptyContact); setSelectedSavedPickupId(""); setSelectedSavedConsigneeId(""); setSavedName(""); setSavedConsigneeName(""); setShipmentDetails({ description: "", weight: "", pieces: "", value: "" }); setInvoices([]); setPreparedInvoices([]); setInvoiceNumber(""); setOrderId(""); setBoxDimensions([{ length: "", width: "", height: "", boxCount: "" }]); setEwayBill(null); setEwayBillNumber(""); setDc({ number: "", date: "", seller: "", buyer: "", value: "", reason: "" }); setPaymentMode("Prepaid"); setRiskType("owner"); setCodAmount(""); setSelectedCourier(null); setSingleAttemptId(""); setSingleSubmitting(false); setBookingPhase("idle"); setShowReview(false); setSingleCompleted(false); setSingleProviderPending(false); setWarehouseCheckNotice(""); setBookingAmount(null); setReviewQuote(null); setReviewQuoteError(""); setBookingNotice(""); setBookingDiagnostic(null); setNotice(""); setInvoicePromptOpen(false); };
   const addInvoiceFiles = async (files: File[]) => {
     const invalid = files.find((file) => !isAllowedDocument(file));
     if (invalid) { setNotice(`${invalid.name} must be a PDF, JPG, or PNG up to 10 MB`); return; }
@@ -1310,7 +1393,7 @@ export default function ShipmentBooking() {
       {result.failed > 0 && <ul className="w-full space-y-2 text-left text-sm">{bulkOutcomes.map(row => row.status === "failed" && <li key={row.sourceRow} className="rounded-lg border border-border p-3"><strong>Row {row.sourceRow}:</strong> {row.message}{row.requestId && <span className="block text-xs text-muted-foreground">Request ID: {row.requestId}</span>}</li>)}</ul>}
       {result.retryable > 0 && <button type="button" disabled={bulkSubmitting} onClick={() => void retryBulkRows()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60">{bulkSubmitting ? "Retrying…" : `Retry ${result.retryable} unresolved rows`}</button>}
       {result.failed > result.retryable && <p className="text-xs text-muted-foreground">Check All Shipments before uploading a correction. Exclude confirmed and pending rows from any new file.</p>}
-      <button type="button" disabled={bulkSubmitting} onClick={() => { setBulkCompleted(false); setShowBulkReview(false); setBulkRows([]); setBulkFile(null); setBulkBatchId(""); setBulkOutcomes([]); setBulkNotice(""); setBookingNotice(""); }} className="rounded-lg border border-border px-4 py-2 text-sm font-semibold disabled:opacity-60">Upload another file</button>
+      <button type="button" disabled={bulkSubmitting} onClick={() => { setBulkCompleted(false); setShowBulkReview(false); fileValidationVersion.current++; bulkInvoiceVersion.current.clear(); setBulkRows([]); setBulkFile(null); setBulkBatchId(""); setBulkFileHash(""); setBulkQuoteRevision(""); setBulkOutcomes([]); setBulkNotice(""); setBookingNotice(""); }} className="rounded-lg border border-border px-4 py-2 text-sm font-semibold disabled:opacity-60">Upload another file</button>
     </div>;
   }
 
@@ -1319,14 +1402,15 @@ export default function ShipmentBooking() {
     const readyRows = bulkRows.filter((row) => !row.errors.length);
     return (
       <div className="pss-page-enter w-full space-y-6 pb-10">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><button type="button" onClick={() => setShowBulkReview(false)} className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" /> Back to upload</button><h1 className="text-2xl font-semibold tracking-tight">Review bulk shipments</h1><p className="mt-1 text-sm text-muted-foreground">Review each shipment; Delhivery B2B PSS pricing is applied at booking.</p></div><button type="button" onClick={downloadBulkDcs} className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-input bg-background px-3 text-xs font-semibold hover:bg-accent"><Download className="h-3.5 w-3.5" /> Download all DCs</button></div>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4"><div className="rounded-xl border border-border bg-card p-3 shadow-xs"><p className="text-xs text-muted-foreground">Total unique</p><p className="mt-1 text-xl font-semibold">{bulkRows.length}</p></div><div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3"><p className="text-xs text-emerald-700 dark:text-emerald-300">Ready</p><p className="mt-1 text-xl font-semibold text-emerald-700 dark:text-emerald-300">{readyRows.length}</p></div><div className="rounded-xl border border-destructive/20 bg-destructive/5 p-3"><p className="text-xs text-destructive">Failed</p><p className="mt-1 text-xl font-semibold text-destructive">{failedCount}</p></div><div className="rounded-xl border border-border bg-card p-3 shadow-xs"><p className="text-xs text-muted-foreground">Needs attention</p><p className="mt-1 text-xl font-semibold">{readyRows.filter((row) => !row.courier || (row.invoiceAvailable && !row.invoice)).length}</p></div></div>
-        <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold">Delhivery B2B bulk booking</p><p className="mt-1 text-xs text-muted-foreground">The assigned PSS rate card is applied when each shipment is booked. Courier rates are never shown.</p></div><div className="relative w-full sm:w-72"><button type="button" aria-haspopup="listbox" aria-expanded={bulkCourierMenuOpen} onClick={() => setBulkCourierMenuOpen((open) => !open)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={bulkAssignCourier ? "text-foreground" : "text-muted-foreground"}>{bulkAssignCourier ? `${couriers.find((courier) => courier.id === bulkAssignCourier)?.name} · PSS pricing applied at booking` : "Use Delhivery B2B for all valid"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkCourierMenuOpen ? "rotate-180" : ""}`} /></button>{bulkCourierMenuOpen && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" onClick={() => { setBulkAssignCourier(""); setBulkCourierMenuOpen(false); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!bulkAssignCourier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select Delhivery B2B for all valid</button>{couriers.map((courier) => <button type="button" role="option" aria-selected={bulkAssignCourier === courier.id} key={courier.id} onClick={() => { setBulkAssignCourier(courier.id); setBulkCourierMenuOpen(false); setBulkRows((current) => current.map((row) => row.errors.length ? row : { ...row, courier: courier.id })); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${bulkAssignCourier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">PSS rate card</span></button>)}</div>}</div></div>
-         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Client-visible PSS wallet debit</p><p className="mt-1 text-xs text-muted-foreground">Amounts are calculated by the PSS Delhivery B2B rate card. Courier costs are never displayed.</p></div>{bulkQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating {readyRows.length} shipment{readyRows.length === 1 ? "" : "s"}…</span> : readyRows.every((row) => bulkQuotes[row.id]) ? <span className="text-xl font-semibold">₹{readyRows.reduce((sum, row) => sum + Number(bulkQuotes[row.id]?.total ?? 0), 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">Some PSS quotes are unavailable</span>}</div>{readyRows.length > 0 && readyRows.every((row) => bulkQuotes[row.id]) && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2">{readyRows.map((row) => <p key={row.id} className="text-xs text-muted-foreground">{row.from} → {row.to} <span className="font-semibold text-foreground">₹{Number(bulkQuotes[row.id]?.total ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}{Object.values(bulkQuotes).some((quote) => quote?.pricing_matrix_fallback) && <p role="status" className="mt-3 rounded-lg border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-900">This bulk quote uses the Standard B2B matrix because an account-specific rate matrix is not configured. The displayed amount is not a courier-specific rate.</p>}</div>
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><button type="button" disabled={bulkSubmitting} onClick={() => { setShowBulkReview(false); setBulkOpen(true); }} className="mb-3 inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground"><ChevronLeft className="h-3.5 w-3.5" /> Back to upload</button><h1 className="text-2xl font-semibold tracking-tight">Review bulk shipments</h1><p className="mt-1 text-sm text-muted-foreground">Review each shipment; the Worker resolves the pickup facility from each row’s consignor address. Explicitly select a courier and attach a real invoice before booking.</p></div><button type="button" onClick={downloadBulkDcs} className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-input bg-background px-3 text-xs font-semibold hover:bg-accent"><Download className="h-3.5 w-3.5" /> Download supplementary DCs</button></div>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4"><div className="rounded-xl border border-border bg-card p-3 shadow-xs"><p className="text-xs text-muted-foreground">Total rows</p><p className="mt-1 text-xl font-semibold">{bulkRows.length}</p></div><div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3"><p className="text-xs text-emerald-700 dark:text-emerald-300">Ready</p><p className="mt-1 text-xl font-semibold text-emerald-700 dark:text-emerald-300">{readyRows.filter(row => bulkReady(row)).length}</p></div><div className="rounded-xl border border-destructive/20 bg-destructive/5 p-3"><p className="text-xs text-destructive">Failed</p><p className="mt-1 text-xl font-semibold text-destructive">{failedCount}</p></div><div className="rounded-xl border border-border bg-card p-3 shadow-xs"><p className="text-xs text-muted-foreground">Needs attention</p><p className="mt-1 text-xl font-semibold">{readyRows.filter((row) => !bulkReady(row)).length}</p></div></div>
+        <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold">Delhivery B2B bulk booking</p><p className="mt-1 text-xs text-muted-foreground">The assigned PSS rate card is applied when each shipment is booked. Courier rates are never shown.</p></div><div className="relative w-full sm:w-72"><button type="button" aria-haspopup="listbox" disabled={bulkSubmitting} aria-expanded={bulkCourierMenuOpen} onClick={() => setBulkCourierMenuOpen((open) => !open)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={bulkAssignCourier ? "text-foreground" : "text-muted-foreground"}>{bulkAssignCourier ? `${couriers.find((courier) => courier.id === bulkAssignCourier)?.name} · PSS pricing applied at booking` : "Use Delhivery B2B for all valid"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkCourierMenuOpen ? "rotate-180" : ""}`} /></button>{bulkCourierMenuOpen && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" disabled={bulkSubmitting} onClick={() => { setBulkAssignCourier(""); setBulkCourierMenuOpen(false); setBulkRows(current => current.map(row => ({...row, courier: ""}))); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!bulkAssignCourier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select Delhivery B2B for all valid</button>{couriers.map((courier) => <button type="button" role="option" disabled={bulkSubmitting} aria-selected={bulkAssignCourier === courier.id} key={courier.id} onClick={() => { setBulkAssignCourier(courier.id); setBulkCourierMenuOpen(false); setBulkRows((current) => current.map((row) => row.errors.length ? row : { ...row, courier: courier.id })); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${bulkAssignCourier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">PSS rate card</span></button>)}</div>}</div></div>
+         <div className="rounded-xl border border-primary/20 bg-primary/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm font-semibold">Client-visible PSS wallet debit</p><p className="mt-1 text-xs text-muted-foreground">Amounts are calculated by the PSS Delhivery B2B rate card. Courier costs are never displayed.</p></div>{bulkQuoteLoading ? <span className="text-xs font-semibold text-muted-foreground">Calculating {readyRows.length} shipment{readyRows.length === 1 ? "" : "s"}…</span> : readyRows.every((row) => bulkQuoteFor(row)) ? <span className="text-xl font-semibold">₹{readyRows.reduce((sum, row) => sum + Number(bulkQuoteFor(row)?.total ?? 0), 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span> : <span className="text-xs font-semibold text-destructive">Some PSS quotes are unavailable</span>}</div>{readyRows.length > 0 && readyRows.every((row) => bulkQuoteFor(row)) && <div className="mt-3 grid gap-2 border-t border-primary/10 pt-3 sm:grid-cols-2">{readyRows.map((row) => <p key={row.id} className="text-xs text-muted-foreground">{row.from} → {row.to} <span className="font-semibold text-foreground">₹{Number(bulkQuoteFor(row)?.total ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></p>)}</div>}{readyRows.some(row => bulkQuoteFor(row)?.pricing_matrix_fallback) && <p role="status" className="mt-3 rounded-lg border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-900">This bulk quote uses the Standard B2B matrix because an account-specific rate matrix is not configured. The displayed amount is not a courier-specific rate.</p>}</div>
         {failedCount > 0 && <div className="flex flex-col gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-destructive">{failedCount} booking{failedCount === 1 ? "" : "s"} failed validation</p><p className="mt-1 text-xs text-muted-foreground">These rows cannot be assigned because one or more required fields are invalid. Courier serviceability is checked when enabled.</p></div><button type="button" onClick={downloadFailedRows} className="inline-flex h-8 items-center justify-center gap-2 rounded-lg border border-destructive/20 bg-background px-3 text-xs font-semibold text-destructive hover:bg-destructive/5"><Download className="h-3.5 w-3.5" /> Download failed rows</button></div>}
-        <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"><div className="hidden grid-cols-[1.3fr_1.3fr_1fr_180px] gap-4 border-b border-border bg-muted/40 px-4 py-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground md:grid"><span>From</span><span>To</span><span>Payment</span><span>Courier</span></div><div className="divide-y divide-border">{bulkRows.map((row) => <div key={row.id} className={`grid gap-3 px-4 py-4 md:grid-cols-[1.3fr_1.3fr_1fr_180px] md:items-center ${row.errors.length ? "bg-destructive/3" : ""}`}><div><p className="text-sm font-semibold">{row.from || "Missing from address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.originPincode || "—"}</p></div><div><p className="text-sm font-semibold">{row.to || "Missing to address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.destinationPincode || "—"}</p></div><div><span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${row.paymentMode === "COD" ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : "bg-muted text-muted-foreground"}`}>{row.paymentMode}{row.paymentMode === "COD" && ` · ₹${row.codAmount}`}</span>{!row.invoiceAvailable && <p className="mt-2 text-[11px] text-violet-600">DC will be generated automatically</p>}</div><div>{row.errors.length ? <div><span className="inline-flex rounded-full bg-destructive/10 px-2 py-1 text-[11px] font-semibold text-destructive">Failed</span><p className="mt-2 text-[11px] leading-4 text-destructive">{row.errors.join(" · ")}</p></div> : <div className="relative"><button type="button" aria-label={`Courier for ${row.from} to ${row.to}`} aria-expanded={bulkRowCourierMenuOpen === row.id} onClick={() => setBulkRowCourierMenuOpen((open) => open === row.id ? null : row.id)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={row.courier ? "text-foreground" : "text-muted-foreground"}>{row.courier ? couriers.find((courier) => courier.id === row.courier)?.name : "Select courier"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkRowCourierMenuOpen === row.id ? "rotate-180" : ""}`} /></button>{bulkRowCourierMenuOpen === row.id && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full min-w-48 overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: "" } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!row.courier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select courier</button>{couriers.map((courier) => <button type="button" role="option" aria-selected={row.courier === courier.id} key={courier.id} onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: courier.id } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${row.courier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">{courier.rate}</span></button>)}</div>}</div>}{!row.errors.length && row.invoiceAvailable && <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-primary"><Upload className="h-3 w-3" />{row.invoice ? row.invoice.name : "Upload invoice"}<input type="file" accept=".pdf,.jpg,.jpeg,.png" className="hidden" onChange={(event) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, invoice: event.target.files?.[0] || null } : item))} /></label>}</div></div>)}</div></div>
+        <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"><div className="hidden grid-cols-[1.3fr_1.3fr_1fr_180px] gap-4 border-b border-border bg-muted/40 px-4 py-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground md:grid"><span>From</span><span>To</span><span>Payment</span><span>Courier</span></div><div className="divide-y divide-border">{bulkRows.map((row) => <div key={row.id} className={`grid gap-3 px-4 py-4 md:grid-cols-[1.3fr_1.3fr_1fr_180px] md:items-center ${row.errors.length ? "bg-destructive/3" : ""}`}><div><p className="text-sm font-semibold">{row.from || "Missing from address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.originPincode || "—"}</p></div><div><p className="text-sm font-semibold">{row.to || "Missing to address"}</p><p className="mt-0.5 text-[11px] text-muted-foreground">PIN {row.destinationPincode || "—"}</p></div><div><span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${row.paymentMode === "COD" ? "bg-amber-500/10 text-amber-700 dark:text-amber-300" : "bg-muted text-muted-foreground"}`}>{row.paymentMode}{row.paymentMode === "COD" && ` · ₹${row.codAmount}`}</span>{row.dimensions.length > 0 && <p className="mt-2 text-[11px] text-muted-foreground">{row.dimensions.map(d => `${d.length} × ${d.width} × ${d.height} cm (${d.quantity})`).join("; ")}</p>}{!row.invoiceAvailable && <p className="mt-2 text-[11px] text-violet-600">Download the supplementary DC above. Client-panel booking still requires an invoice file and actual invoice number; DC-only booking is not available here.</p>}</div><div>{row.errors.length ? <div><span className="inline-flex rounded-full bg-destructive/10 px-2 py-1 text-[11px] font-semibold text-destructive">Failed</span><p className="mt-2 text-[11px] leading-4 text-destructive">{row.errors.join(" · ")}</p></div> : <div className="relative"><button type="button" aria-label={`Courier for ${row.from} to ${row.to}`} disabled={bulkSubmitting} aria-expanded={bulkRowCourierMenuOpen === row.id} onClick={() => setBulkRowCourierMenuOpen((open) => open === row.id ? null : row.id)} className="flex h-10 w-full items-center justify-between rounded-lg border border-input bg-background px-3 text-left text-sm text-foreground shadow-xs transition hover:border-primary/50 focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/10"><span className={row.courier ? "text-foreground" : "text-muted-foreground"}>{row.courier ? couriers.find((courier) => courier.id === row.courier)?.name : "Select courier"}</span><ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform ${bulkRowCourierMenuOpen === row.id ? "rotate-180" : ""}`} /></button>{bulkRowCourierMenuOpen === row.id && <div role="listbox" className="absolute right-0 top-full z-30 mt-2 w-full min-w-48 overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl"><button type="button" disabled={bulkSubmitting} onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: "" } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center rounded-lg px-3 py-2.5 text-left text-sm transition ${!row.courier ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>Select courier</button>{couriers.map((courier) => <button type="button" role="option" disabled={bulkSubmitting} aria-selected={row.courier === courier.id} key={courier.id} onClick={() => { setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, courier: courier.id } : item)); setBulkRowCourierMenuOpen(null); }} className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm transition ${row.courier === courier.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-accent"}`}><span>{courier.name}</span><span className="text-xs text-muted-foreground">{courier.rate}</span></button>)}</div>}</div>}{!row.errors.length && <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-primary"><Upload className="h-3 w-3" />{row.invoice ? row.invoice.name : "Upload invoice"}<input type="file" accept=".pdf,.jpg,.jpeg,.png" className="hidden" disabled={bulkSubmitting} onChange={(event) => void attachBulkInvoice(row.id, event.target)} /></label>}{!row.errors.length && <label className="mt-2 block space-y-1 text-[11px] font-medium">Invoice number<input aria-label={`Invoice number for row ${row.sourceRow}`} value={row.invoiceNumber} maxLength={25} disabled={bulkSubmitting} onChange={event => setBulkRows(current => current.map(item => item.id === row.id ? { ...item, invoiceNumber: event.target.value } : item))} className={field} placeholder="Actual invoice number" /></label>}{!row.errors.length && bulkQuoteError(row) && <p role="alert" className="mt-2 text-[11px] text-destructive">{bulkQuoteError(row)}</p>}{!row.errors.length && !row.courier && <p className="mt-2 text-[11px] text-muted-foreground">Select a courier to calculate the PSS price.</p>}{!row.errors.length && (!row.invoice || !row.invoiceNumber.trim() || row.invoiceNumber.trim().length > 25) && <p className="mt-2 text-[11px] text-muted-foreground">A valid invoice file and actual invoice number (up to 25 characters) are required.</p>}</div></div>)}</div></div>
         {editingBulkRow && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setEditingBulkRow(null)}><div className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between"><div><h2 className="text-base font-semibold">Edit shipment row</h2><p className="mt-1 text-xs text-muted-foreground">Correct the row, then validate it again before assigning a courier.</p></div><button type="button" aria-label="Close row editor" onClick={() => setEditingBulkRow(null)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent"><X className="h-4 w-4" /></button></div>{(() => { const row = bulkRows.find((item) => item.id === editingBulkRow); if (!row) return null; const setRow = (key: keyof BulkShipment, value: string) => setBulkRows((current) => current.map((item) => item.id === row.id ? { ...item, [key]: value } : item)); return <div className="mt-4 grid grid-cols-2 gap-3"><input aria-label="Bulk row origin address" className={field} placeholder="From" value={row.from} onChange={(event) => setRow("from", event.target.value)} /><input aria-label="Bulk row destination address" className={field} placeholder="To" value={row.to} onChange={(event) => setRow("to", event.target.value)} /><BulkPincodeField label="Origin PIN" value={row.originPincode} onChange={(value) => setRow("originPincode", value)} /><BulkPincodeField label="Destination PIN" value={row.destinationPincode} onChange={(value) => setRow("destinationPincode", value)} /><input aria-label="Bulk row product description" className={`${field} col-span-2`} placeholder="Description" value={row.description} onChange={(event) => setRow("description", event.target.value)} /><input aria-label="Bulk row weight in kilograms" className={field} placeholder="Weight (kg)" value={row.weight} onChange={(event) => setRow("weight", event.target.value)} /><input aria-label="Bulk row pieces or boxes" className={field} placeholder="Pieces" value={row.pieces} onChange={(event) => setRow("pieces", event.target.value)} /><div className="col-span-2 flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => setEditingBulkRow(null)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Done editing</button></div></div>; })()}</div></div>}
-        <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">{readyRows.length} valid shipment{readyRows.length === 1 ? "" : "s"} ready. Assign a courier, attach required invoices, and confirm the PSS debit before booking.</p><button type="button" onClick={() => void confirmBulkProduction()} disabled={bulkSubmitting || bulkQuoteLoading || readyRows.length === 0 || readyRows.some((row) => !row.courier || (row.invoiceAvailable && !row.invoice) || !bulkQuotes[row.id]?.quote_id)} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bulkSubmitting ? "Saving bulk bookings…" : "Confirm bulk bookings"}</button></div>
+        {bulkNotice && <p role="alert" className="text-xs text-destructive">{bulkNotice}</p>}
+        <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-muted-foreground">{readyRows.length} valid shipment{readyRows.length === 1 ? "" : "s"} ready. Assign a courier, attach required invoices, and confirm the PSS debit before booking.</p><button type="button" onClick={() => void confirmBulkProduction()} disabled={bulkSubmitting || bulkQuoteLoading || readyRows.length === 0 || kycStatus?.approved !== true || readyRows.some(row => !bulkReady(row))} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" /> {bulkSubmitting ? "Saving bulk bookings…" : "Confirm bulk bookings"}</button></div>
       </div>
     );
   }
@@ -1389,7 +1473,7 @@ export default function ShipmentBooking() {
       </form>
 
       {pendingDelete && <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm" onClick={() => setPendingDelete(null)}><div role="dialog" aria-modal="true" aria-labelledby="delete-saved-title" className="w-full max-w-sm rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start gap-3"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive"><TriangleAlert className="h-4 w-4" /></span><div><h2 id="delete-saved-title" className="text-sm font-semibold">Delete saved {pendingDelete} address?</h2><p className="mt-1 text-xs leading-5 text-muted-foreground">This removes the saved shortcut permanently. Your current form fields will not be changed.</p></div></div><div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setPendingDelete(null)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Cancel</button><button type="button" onClick={confirmDelete} className="rounded-lg bg-destructive px-3 py-2 text-xs font-semibold text-destructive-foreground hover:bg-destructive/90">Delete address</button></div></div></div>}
-      {bulkOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setBulkOpen(false)}><div className="w-full max-w-2xl rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start justify-between"><div><div className="mb-1 flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /><h2 className="text-base font-semibold">Bulk shipment upload</h2></div><p className="text-xs text-muted-foreground">Upload one shipment per row. Valid rows are saved after review.</p></div><button type="button" aria-label="Close bulk upload" onClick={() => setBulkOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"><X className="h-4 w-4" /></button></div><div className="mt-5 rounded-xl border border-dashed border-primary/40 bg-primary/3 p-5 text-center"><input ref={bulkFileRef} type="file" accept=".csv,.xlsx" className="hidden" onChange={(event) => { fileValidationVersion.current++; setValidatingBulkFile(false); setBulkFile(event.target.files?.[0] || null); setBulkRows([]); setBulkBatchId(""); setBulkNotice(""); }} /><button type="button" onClick={() => bulkFileRef.current?.click()} className="inline-flex items-center gap-2 rounded-lg border border-input bg-background px-3 py-2 text-xs font-semibold hover:bg-accent"><FileText className="h-3.5 w-3.5 text-primary" />{bulkFile ? bulkFile.name : "Choose CSV or XLSX"}</button><p className="mt-2 text-[11px] text-muted-foreground">Required: from/to addresses, origin/destination city, state and PIN, contacts, description, weight, pieces, invoice status, payment mode.</p></div><div className="mt-4 flex flex-wrap items-center justify-between gap-2"><button type="button" onClick={downloadBulkTemplate} className="inline-flex items-center gap-2 text-xs font-semibold text-primary hover:underline"><Download className="h-3.5 w-3.5" /> Download template</button><button type="button" onClick={parseBulkFile} disabled={validatingBulkFile} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> {validatingBulkFile ? "Validating…" : "Validate file"}</button></div>{bulkNotice && <p className="mt-3 text-xs font-medium text-primary">{bulkNotice}</p>}{bulkRows.length > 0 && <div className="mt-4 rounded-xl border border-border bg-muted/30 p-3"><div className="flex items-center justify-between text-xs"><span><span className="font-semibold text-foreground">{bulkRows.length}</span> shipment rows detected</span><span className="text-destructive">{bulkRows.filter((row) => row.errors.length).length} failed</span></div><div className="mt-3 flex justify-end"><button type="button" onClick={() => { setBulkOpen(false); setShowBulkReview(true); }} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90">Review shipments <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></button></div></div>}</div></div>}
+      {bulkOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setBulkOpen(false)}><div className="w-full max-w-2xl rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start justify-between"><div><div className="mb-1 flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /><h2 className="text-base font-semibold">Bulk shipment upload</h2></div><p className="text-xs text-muted-foreground">Upload one shipment per row. Valid rows are saved after review.</p></div><button type="button" aria-label="Close bulk upload" onClick={() => setBulkOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"><X className="h-4 w-4" /></button></div><div className="mt-5 rounded-xl border border-dashed border-primary/40 bg-primary/3 p-5 text-center"><input ref={bulkFileRef} type="file" accept=".csv,.xlsx" className="hidden" onChange={(event) => { fileValidationVersion.current++; setValidatingBulkFile(false); setBulkFile(event.target.files?.[0] || null); event.target.value = ""; bulkInvoiceVersion.current.clear(); setBulkRows([]); setBulkBatchId(""); setBulkFileHash(""); setBulkQuoteRevision(""); setBulkAssignCourier(""); setBulkNotice(""); }} /><button type="button" onClick={() => bulkFileRef.current?.click()} className="inline-flex items-center gap-2 rounded-lg border border-input bg-background px-3 py-2 text-xs font-semibold hover:bg-accent"><FileText className="h-3.5 w-3.5 text-primary" />{bulkFile ? bulkFile.name : "Choose CSV or XLSX"}</button><p className="mt-2 text-[11px] text-muted-foreground">Required: addresses, city/state/PIN, contacts, description, weight, pieces, invoice status and payment mode. Optional box_groups: length x width x height x boxes, separated by semicolons (e.g. 10x10x10x2;20x30x40x1). Enter invoice_number in the file or review.</p></div><div className="mt-4 flex flex-wrap items-center justify-between gap-2"><button type="button" onClick={downloadBulkTemplate} className="inline-flex items-center gap-2 text-xs font-semibold text-primary hover:underline"><Download className="h-3.5 w-3.5" /> Download template</button><button type="button" onClick={parseBulkFile} disabled={validatingBulkFile} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> {validatingBulkFile ? "Validating…" : "Validate file"}</button></div>{bulkNotice && <p className="mt-3 text-xs font-medium text-primary">{bulkNotice}</p>}{bulkRows.length > 0 && <div className="mt-4 rounded-xl border border-border bg-muted/30 p-3"><div className="flex items-center justify-between text-xs"><span><span className="font-semibold text-foreground">{bulkRows.length}</span> shipment rows detected</span><span className="text-destructive">{bulkRows.filter((row) => row.errors.length).length} failed</span></div><div className="mt-3 flex justify-end"><button type="button" onClick={() => { setBulkOpen(false); setShowBulkReview(true); }} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90">Review shipments <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></button></div></div>}</div></div>}
 
       {dcOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs" onClick={() => setDcOpen(false)}><div className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl" onClick={(e) => e.stopPropagation()}><div className="mb-5 flex items-start justify-between"><div><div className="mb-1 flex items-center gap-2"><FileText className="h-4 w-4 text-primary" /><h2 className="text-base font-semibold">Create Delivery Challan</h2></div><p className="text-xs text-muted-foreground">Download a supplementary document. Delhivery B2B still requires the invoice and invoice number.</p></div><button type="button" aria-label="Close" onClick={() => setDcOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"><X className="h-4 w-4" /></button></div><div className="grid max-h-[65vh] grid-cols-2 gap-3 overflow-y-auto pr-1"><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Challan number<input id="dc-number" required className={field} placeholder="Challan number" value={dc.number} onChange={(e) => update(setDc, "number", e.target.value)} /></label><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Challan date<input id="dc-date" required className={field} type="date" value={dc.date} onChange={(e) => update(setDc, "date", e.target.value)} /></label><label className="col-span-2 grid gap-1 text-xs font-semibold text-muted-foreground">Seller / consignor name<input id="dc-seller" required className={field} placeholder="Seller / consignor name" value={dc.seller} onChange={(e) => update(setDc, "seller", e.target.value)} /></label><label className="col-span-2 grid gap-1 text-xs font-semibold text-muted-foreground">Buyer / consignee name<input id="dc-buyer" required className={field} placeholder="Buyer / consignee name" value={dc.buyer} onChange={(e) => update(setDc, "buyer", e.target.value)} /></label><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Shipment value (₹)<input id="dc-value" required className={field} placeholder="Shipment value (₹)" type="number" value={dc.value} onChange={(e) => update(setDc, "value", e.target.value)} /></label><label className="grid gap-1 text-xs font-semibold text-muted-foreground">Reason for transport<input id="dc-reason" required className={field} placeholder="Reason for transport" value={dc.reason} onChange={(e) => update(setDc, "reason", e.target.value)} /></label></div><div className="mt-5 flex justify-end gap-2 border-t border-border pt-4"><button type="button" onClick={() => setDcOpen(false)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Cancel</button><button type="button" onClick={downloadDc} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Download className="h-3.5 w-3.5" /> Save & download DC</button></div></div></div>}
       {invoicePromptOpen && <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" role="presentation"><div role="dialog" aria-modal="true" aria-labelledby="invoice-required-title" className="w-full max-w-md rounded-2xl border border-border bg-popover p-5 text-popover-foreground shadow-2xl"><div className="flex items-start gap-3"><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"><FileText className="h-5 w-5" /></span><div><h2 id="invoice-required-title" className="text-base font-semibold">Invoice required before review</h2><p className="mt-1 text-sm leading-5 text-muted-foreground">Delhivery B2B requires an invoice for this shipment. This booking is paused here; upload the invoice when ready and the form will remain open.</p></div></div><div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setInvoicePromptOpen(false)} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Keep editing</button><button type="button" onClick={() => fileRef.current?.click()} className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90"><Upload className="h-3.5 w-3.5" /> Upload invoice</button></div></div></div>}

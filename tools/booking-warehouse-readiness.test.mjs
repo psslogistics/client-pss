@@ -80,7 +80,7 @@ function fixture(read) {
   const noop = () => undefined;
   const courier = { id: "account-b2b", accountId: "account-b2b", provider: "delhivery" };
   const context = {
-    singleSubmitInFlight: lock, warehouseCheckInFlight: check, warehouses: [],
+    workspaceActive: { current: true }, singleSubmitInFlight: lock, warehouseCheckInFlight: check, warehouses: [],
     singleSubmitting: false, selectedCourier: courier.id, kycStatus: { approved: true }, couriers: [courier],
     selectedSavedPickupId: active.id, selectedSavedConsigneeId: "fixture-destination", setWarehouseCheckNotice: captureNotice,
     setBookingNotice: captureNotice, setBookingDiagnostic: noop, setSingleSubmitting: noop, setBookingPhase: value => phases.push(value),
