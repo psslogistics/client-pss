@@ -9,7 +9,7 @@ export default function SupportTicketCreationPage() {
   return (
     <DelhiverySurface eyebrow="Support" title="Support" description="Open, review, and follow up on support requests from one place.">
       <DelhiveryTabs tabs={["Open", "Resolved", "Closed"]} active={activeStatus} onChange={setActiveStatus} />
-      <SupportTicketCreation statusFilter={activeStatus} />
+      <SupportTicketCreation statusFilter={activeStatus} onStatusChange={setActiveStatus} />
     </DelhiverySurface>
   );
 }

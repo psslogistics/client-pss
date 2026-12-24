@@ -14,12 +14,14 @@ const MAX_SESSION_CACHE_BYTES = 1_500_000;
 const getCache = new Map<string, { expiresAt: number; value: unknown }>();
 const getInFlight = new Map<string, Promise<unknown>>();
 let authExpiryInFlight: Promise<void> | null = null;
+let readCacheGeneration = 0;
 const DATA_SYNC_EVENT = "pss-data-invalidated";
 const DATA_SYNC_STORAGE_KEY = "pss-data-invalidated-at";
 let dataSyncChannel: BroadcastChannel | null = null;
 let dataSyncInitialized = false;
 
 const clearReadCaches = () => {
+  ++readCacheGeneration;
   getCache.clear();
   getInFlight.clear();
   if (typeof window !== "undefined") {
@@ -136,13 +138,15 @@ export function getPssErrorDetails(error: unknown, fallback = "The request could
   return { category, message: userMessage, technicalMessage, providerCode, requestId, retryable: typeof nestedError.retryable === "boolean" ? nestedError.retryable : category === "network" || category === "server" || category === "provider" || status === 408 || status === 409 || status === 429, staleData: typeof nestedError.stale_data === "boolean" ? nestedError.stale_data : false };
 }
 
-export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T> {
+/** Optional per-workspace actor pin; never forwarded as a request field. */
+export async function pssApi<T>(path: string, { expectedUserId, ...init }: RequestInit & { expectedUserId?: string } = {}): Promise<T> {
   initializeDataSync();
   if (!sessionInFlight) {
     sessionInFlight = createClient().auth.getSession().finally(() => { sessionInFlight = null; });
   }
   const { data: { session } } = await sessionInFlight;
   if (!session?.access_token) { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
+  if (expectedUserId && session.user.id !== expectedUserId) throw new Error("Your account changed. Reopen this workspace before continuing.");
   const baseUrl = process.env.NEXT_PUBLIC_PSS_API_URL;
   if (!baseUrl) throw new Error("PSS API is not configured.");
   const mutating = ["POST", "PUT", "PATCH", "DELETE"].includes((init.method ?? "GET").toUpperCase());
@@ -166,6 +170,7 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
     const pending = getInFlight.get(cacheKey);
     if (pending) return pending as Promise<T>;
   }
+  const requestGeneration = readCacheGeneration;
   const request = (async () => {
   const controller = new AbortController();
   const labelArtifactRequest = !mutating && /^\/v1\/shipments\/[^/]+\/(?:label|sticker)(?:\?|$)/.test(path);
@@ -182,19 +187,22 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
     if (response.status === 401) {
       const refreshed = await createClient().auth.refreshSession();
       const refreshedToken = refreshed.data.session?.access_token;
+      if (refreshedToken && refreshed.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
       if (refreshedToken) response = await fetch(endpoint, { ...init, cache: providerRefresh ? "no-store" : init.cache, signal: controller.signal, headers: requestHeaders(refreshedToken) });
       else { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } }); }
     }
     const payload = await response.json().catch(() => ({})) as T & { error?: { message?: string; user_safe_message?: string } };
     if (response.status === 401) { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, payload); }
     if (!response.ok) throw new PssApiError(payload.error?.user_safe_message || payload.error?.message || "The PSS API request failed.", response.status, payload);
-    if (!mutating && !providerRefresh && !bypassCache) {
+    if (!mutating && !providerRefresh && !bypassCache && requestGeneration === readCacheGeneration) {
       const expiresAt = Date.now() + GET_CACHE_TTL_MS;
       getCache.set(cacheKey, { expiresAt, value: payload });
       if (isSessionCachedRead(path)) {
         try { const serialized = JSON.stringify({ expiresAt: Date.now() + SESSION_CACHE_TTL_MS, value: payload }); if (serialized.length <= MAX_SESSION_CACHE_BYTES) sessionStorage.setItem(sessionKey(session.user.id, path), serialized); } catch { /* ignore quota or privacy-mode failures */ }
       }
-    } else {
+    } else if (mutating || providerRefresh) {
+      // A fresh ordinary GET is read-only. Broadcasting on cache bypass caused
+      // data-sync subscribers to reload each other indefinitely.
       broadcastDataInvalidation();
     }
     return payload;
@@ -205,7 +213,11 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
   })();
   if (!mutating && !bypassCache) {
     getInFlight.set(cacheKey, request);
-    void request.finally(() => getInFlight.delete(cacheKey)).catch(() => undefined);
+    void request.finally(() => {
+      // An invalidation may have started a new request for the same key while
+      // this older request was still running. Never remove its replacement.
+      if (getInFlight.get(cacheKey) === request) getInFlight.delete(cacheKey);
+    }).catch(() => undefined);
   }
   if (staleValue !== undefined) {
     void request.catch(() => undefined);
