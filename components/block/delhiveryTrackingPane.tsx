@@ -194,12 +194,13 @@ function mapShipment(row: Record<string, unknown>): Shipment {
   const consignor = addressName(row.origin_address_json) || String(row.consignor ?? "").trim() || "Not provided";
   const consignee = addressName(row.destination_address_json) || String(row.consignee ?? "").trim() || "Not provided";
   const legacyReference = trackingNumber || providerReference;
-  const reference = lrNumber || masterAwb || pickupReference || legacyReference || identity.display || "Not recorded";
+  const isTrackon = String(row.provider ?? "").toLowerCase() === "trackon";
+  const reference = (isTrackon ? legacyReference : lrNumber || masterAwb || pickupReference || legacyReference) || identity.display || "Not recorded";
   const pssReference = identity.pss;
-  const referenceLabel = lrNumber ? "LRN" : masterAwb ? "Master AWB" : pickupReference ? "PUR" : legacyReference ? "Provider reference" : identity.displayLabel;
+  const referenceLabel = isTrackon ? legacyReference ? "AWB" : identity.displayLabel : lrNumber ? "LRN" : masterAwb ? "Master AWB" : pickupReference ? "PUR" : legacyReference ? "Provider reference" : identity.displayLabel;
   const createdAt = String(row.created_at ?? "");
   const rawEvents = Array.isArray(row.tracking_events) ? row.tracking_events as Array<Record<string, unknown>> : [];
-  const providerEvents = rawEvents.filter((event) => (String(row.provider ?? "").toLowerCase() === "trackon" ? /^provider:trackon$/i : /^(provider|webhook):delhivery$/i).test(String(event.source ?? event.created_by_user_id ?? "").trim()));
+  const providerEvents = rawEvents.filter((event) => (isTrackon ? /^provider:trackon$/i : /^(provider|webhook):delhivery$/i).test(String(event.source ?? event.created_by_user_id ?? "").trim()));
   const events = (providerEvents.length ? providerEvents : rawEvents).map((event) => ({
     title: customerEventTitle(event.status, event.description),
     description: customerEventDescription(event.status, event.description),
@@ -211,7 +212,7 @@ function mapShipment(row: Record<string, unknown>): Shipment {
   const providerSyncStatus = String(row.provider_sync_status ?? "").trim() || undefined;
   const fallbackEventDescription = status === "Exception" || providerSyncStatus?.toLowerCase() === "failed"
     ? "Shipment needs attention. Courier confirmation is not available."
-    : status === "Booked" && !(lrNumber || masterAwb)
+    : status === "Booked" && !(isTrackon ? legacyReference : lrNumber || masterAwb)
       ? "Booking request recorded; awaiting courier confirmation."
       : "No courier tracking events are available yet.";
   return {
@@ -256,7 +257,8 @@ function mapShipment(row: Record<string, unknown>): Shipment {
 
 const statusLabel = (shipment: Shipment) => {
   if (shipment.providerSyncStatus?.toLowerCase() === "failed" && shipment.status === "Exception") return "Provider booking failed";
-  if (shipment.status === "Booked" && !(shipment.lrNumber || shipment.masterAwb || shipment.trackingNumber || shipment.providerReference)) return "Awaiting courier confirmation";
+  const hasCourierReference = shipment.provider.toLowerCase() === "trackon" ? Boolean(shipment.trackingNumber || shipment.providerReference) : Boolean(shipment.lrNumber || shipment.masterAwb || shipment.trackingNumber || shipment.providerReference);
+  if (shipment.status === "Booked" && !hasCourierReference) return "Awaiting courier confirmation";
   if (shipment.status === "Booked" && shipment.events.some((event) => event.title === "Manifested" || /manifested|manifest/i.test(event.description))) return "Manifested";
   if (shipment.status === "Booked") return "Ready to Ship";
   return shipment.status;
