@@ -4,7 +4,7 @@ const source = await readFile(new URL("../lib/billing-export.ts", import.meta.ur
 const block = await readFile(new URL("../components/block/billingInvoiceManagement.tsx", import.meta.url), "utf8");
 const invoice = await readFile(new URL("../lib/invoice-pdf.ts", import.meta.url), "utf8");
 const dates = await readFile(new URL("../lib/billing-date.ts", import.meta.url), "utf8");
-const worker = await readFile(new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
+const worker = await readFile(process.env.PSS_WORKER_SOURCE || new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
 const checks = [
   ["linked statement numbering is shared by exports and panel", source.includes("const shipmentInvoiceNumber = statementInvoiceNumber") && block.includes("statementInvoiceNumber(row)")],
   ["legacy and unconfirmed invoice values are not rendered as current invoice numbers", block.includes("isFinanceReviewRecord(row) ? \"Needs finance review\" : statementInvoiceNumber(row)") && block.includes("Unavailable until confirmed")],

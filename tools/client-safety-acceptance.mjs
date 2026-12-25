@@ -15,8 +15,8 @@ const pricingData = await readFile(new URL("../lib/client-pricing-data.ts", impo
 const booking = await readFile(new URL("../components/block/shipmentBooking.tsx", import.meta.url), "utf8");
 const bookingPrefetch = await readFile(new URL("../lib/booking-prefetch.ts", import.meta.url), "utf8");
 const pricingTools = await readFile(new URL("../components/block/pricingTools.tsx", import.meta.url), "utf8");
-const worker = await readFile(new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
-const classificationMigration = await readFile(new URL("../../admin-pss/worker/migrations/20261029_client_test_classification.sql", import.meta.url), "utf8");
+const worker = await readFile(process.env.PSS_WORKER_SOURCE || new URL("../../admin-pss/worker/src/index.ts", import.meta.url), "utf8");
+const classificationMigration = await readFile(process.env.PSS_WORKER_CLASSIFICATION_MIGRATION || new URL("../../admin-pss/worker/migrations/20261029_client_test_classification.sql", import.meta.url), "utf8");
 
 assert.match(operations, /clientShipmentReference/);
 assert.match(operations, /Select shipment/);

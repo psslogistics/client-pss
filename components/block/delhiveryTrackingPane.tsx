@@ -1,7 +1,7 @@
 "use client";
 
 import { positiveRecordedKg, recordedWeightLabel } from "@/lib/recorded-shipment-weight";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   CheckCircle2,
@@ -406,7 +406,7 @@ export default function DelhiveryTrackingPane({ initialShipmentId = "" }: { init
     setQuery("");
   };
 
-  const refreshTracking = async (shipment: Shipment = selected as Shipment) => {
+  const refreshTracking = useCallback(async (shipment: Shipment = selected as Shipment) => {
     if (!shipment) return;
     const trackon = shipment.provider.toLowerCase() === "trackon";
     const hasReference = trackon ? Boolean(shipment.trackingNumber || shipment.providerReference) : Boolean(shipment.lrNumber || shipment.masterAwb || shipment.trackingNumber || shipment.providerReference);
@@ -439,13 +439,13 @@ export default function DelhiveryTrackingPane({ initialShipmentId = "" }: { init
       const providerFailed = providerStatus !== "accepted";
       setNotice(providerFailed ? "Showing stored tracking. Live courier refresh was not confirmed." : "Live tracking loaded.");
     } catch (error) { setNotice(getPssErrorDetails(error, "Live tracking could not be loaded.").message); } finally { setRefreshing(false); }
-  };
+  }, [selected]);
 
   useEffect(() => {
     if (!routeShipmentLoaded || !selected || routeRefreshId.current === selected.id) return;
     routeRefreshId.current = selected.id;
     void refreshTracking(selected);
-  }, [routeShipmentLoaded, selected]);
+  }, [routeShipmentLoaded, selected, refreshTracking]);
 
   const selectedShipmentId = selected?.id;
   useEffect(() => {

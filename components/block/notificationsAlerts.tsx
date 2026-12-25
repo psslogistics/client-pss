@@ -47,6 +47,7 @@ export default function NotificationsAlerts() {
   const actorRef = useRef<string | null>(null);
   const generation = useRef(0);
   const busyRef = useRef(false);
+  const moreRef = useRef(false);
   const keys = useRef(new Map<string, string>());
   const [busy, setBusy] = useState(false);
   const [total, setTotal] = useState(0);
@@ -63,7 +64,7 @@ export default function NotificationsAlerts() {
       actorRef.current = id;
       generation.current++;
       keys.current.clear();
-      busyRef.current = false;
+      busyRef.current = false; moreRef.current = false;
       setBusy(false); setActor(id); setAllNotifications([]); setTotal(0);
       setHasMore(false); setLoadingMore(false); setHydrated(!id);
       setError(id ? "" : "Please sign in again to view notifications.");
@@ -96,7 +97,8 @@ export default function NotificationsAlerts() {
 
   const refresh = () => { generation.current++; setHydrated(false); setAllNotifications([]); setError(""); setNotice(""); setHasMore(false); setReload(value => value + 1); };
   const loadMore = async () => {
-    if (!actor || !hasMore || loadingMore || busyRef.current) return;
+    if (!actor || !hasMore || moreRef.current || busyRef.current) return;
+    moreRef.current = true;
     const requestGeneration = generation.current;
     const currentActor = actor;
     setLoadingMore(true); setError("");
@@ -108,7 +110,7 @@ export default function NotificationsAlerts() {
       setAllNotifications(current => [...current, ...page.items]); setNextOffset(page.nextOffset); setHasMore(page.hasMore); setTotal(page.total);
     } catch (reason) {
       if (requestGeneration === generation.current) setError(getPssErrorDetails(reason, "More notifications could not be loaded.").message);
-    } finally { if (requestGeneration === generation.current) setLoadingMore(false); }
+    } finally { if (requestGeneration === generation.current) { moreRef.current = false; setLoadingMore(false); } }
   };
 
   const unreadIds = useMemo(() => hydrated ? allNotifications.filter((item) => item.unread).map((item) => item.id) : [], [allNotifications, hydrated]);
@@ -121,7 +123,7 @@ export default function NotificationsAlerts() {
   const urgentNotifications = visibleNotifications.filter((item) => item.tone === "critical" || item.tone === "warning").slice(0, 3);
 
   const mark = async (ids: string[]) => {
-    if (!actor || actor !== actorRef.current || busyRef.current || loadingMore || !ids.length) return;
+    if (!actor || actor !== actorRef.current || busyRef.current || moreRef.current || !ids.length) return;
     const currentActor = actor, requestGeneration = generation.current;
     const current = () => actorRef.current === currentActor && generation.current === requestGeneration;
     busyRef.current = true; setBusy(true); setError(""); setNotice("");

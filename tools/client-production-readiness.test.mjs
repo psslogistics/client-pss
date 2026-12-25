@@ -57,6 +57,22 @@ test("late JSON responses from a previous user and prior-user 401 do not reach t
     assert.equal(signedOut(),0);
   });
 });
+test("same-user sign-out/re-entry invalidates pending responses and stale 401 documents never sign out the new actor",async()=>{
+  await fixture(async({pssApi,pssApiFile,clearPssReadCaches,setActor,signedOut})=>{
+    const late=deferred();
+    globalThis.fetch=async()=>late.promise;
+    const pending=pssApi("/v1/shipments");
+    await delay(10);
+    clearPssReadCaches();
+    // Even when the same identity returns, the prior authenticated browser
+    // lifecycle cannot complete a stale UI request.
+    late.resolve(json("old-session-payload"));
+    await assert.rejects(pending,/account changed/);
+    globalThis.fetch=async()=>{setActor("actorB");return new Response("{}",{status:401})};
+    await assert.rejects(pssApiFile("/v1/documents/fixture"),/account changed/);
+    assert.equal(signedOut(),0);
+  });
+});
 test("caller abort cancels obsolete fetch, not an independent request of same URL",async()=>{
   await fixture(async({pssApi})=>{
     let calls=0; const independent=deferred();

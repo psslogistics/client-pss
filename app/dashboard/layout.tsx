@@ -92,6 +92,7 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<{ display_name: string | null; email: string | null; company_name?: string | null }>({ display_name: null, email: null });
   const supabase = useMemo(() => createClient(), []);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [unreadCountExact, setUnreadCountExact] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const currentRoute = allRoutes.find((r) => r.href === pathname)?.title ?? "Dashboard";
@@ -111,7 +112,9 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
         // Compatibility with the legacy endpoint when the Worker is not
         // yet updated: array means recent items, never claim a full count.
         const count = Array.isArray(result.data) ? result.data.filter(item => item.is_read !== true && item.is_read !== 1).length : result.data?.unread_notification_count;
-        if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) setUnreadCount(count);
+        if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+          setUnreadCount(count); setUnreadCountExact(!Array.isArray(result.data));
+        }
       }).catch(() => undefined).finally(() => { inFlight = false; });
     };
     const scheduleUnread = () => {
@@ -196,7 +199,7 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
     };
     const initialTimer = window.setTimeout(() => void loadProfile(), 700);
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "SIGNED_OUT") { clearPssReadCaches(); setUnreadCount(0); setSearchQuery(""); setSearchOpen(false); setProfile({ display_name: null, email: null }); }
+      if (event === "SIGNED_OUT") { clearPssReadCaches(); setUnreadCount(0); setUnreadCountExact(false); setSearchQuery(""); setSearchOpen(false); setProfile({ display_name: null, email: null }); }
       if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "INITIAL_SESSION") window.setTimeout(() => { if (active) void loadProfile(); }, 0);
     });
     return () => {
@@ -283,7 +286,7 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
             <span className="flex-1 text-left truncate">Search shipments, references...</span>
             <kbd className="hidden sm:inline-flex h-5 items-center justify-center gap-2 px-1.5 text-[10px] font-medium text-muted-foreground leading-none"><span className="text-[10px]">⌘</span><span>K</span></kbd>
           </button>
-          <Link href="/dashboard/notificationsAlerts" aria-label={unreadCount ? `Notifications, ${unreadCount} unread` : "Notifications"} className="relative shrink-0 size-8 grid place-items-center rounded-lg hover:bg-accent transition-colors">
+          <Link href="/dashboard/notificationsAlerts" aria-label={unreadCount ? `Notifications, ${unreadCountExact ? "" : "at least "}${unreadCount} unread` : "Notifications"} className="relative shrink-0 size-8 grid place-items-center rounded-lg hover:bg-accent transition-colors">
             <Bell className="size-[18px] opacity-60" />
             {unreadCount > 0 && <span className="absolute -right-1 -top-1 grid min-h-4 min-w-4 place-items-center rounded-full border-2 border-background bg-destructive px-1 text-[9px] font-bold leading-none text-destructive-foreground">{unreadCount > 99 ? "99+" : unreadCount}</span>}
           </Link>

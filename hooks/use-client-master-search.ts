@@ -11,6 +11,11 @@ export function useClientMasterSearch(open: boolean, query: string) {
   const term = normalizeClientMasterSearch(query);
   const [state, setState] = useState<SearchState | null>(null);
   const [retry, setRetry] = useState(0);
+  const [input, setInput] = useState({ open, term });
+  if (input.open !== open || input.term !== term) {
+    setInput({ open, term });
+    setState(null);
+  }
   useEffect(() => {
     if (!open || term.length < 2) return;
     const controller = new AbortController();

@@ -13,6 +13,7 @@ const MAX_CACHE_ENTRY_BYTES = 250_000;
 const getCache = new Map<string, { expiresAt: number; value: unknown; bytes: number }>();
 let cacheBytes = 0;
 let activeActor: string | null = null;
+let actorGeneration = 0;
 const evictCache = (key: string) => {
   const entry = getCache.get(key);
   if (entry) cacheBytes -= entry.bytes;
@@ -92,6 +93,9 @@ export function subscribePssDataSync(listener: () => void) {
 }
 
 export function clearPssReadCaches() {
+  activeActor = null;
+  actorGeneration++;
+  sessionInFlight = null;
   clearReadCaches();
 }
 
@@ -107,6 +111,14 @@ const expireAuthSession = () => {
   return authExpiryInFlight;
 };
 let sessionInFlight: ReturnType<ReturnType<typeof createClient>["auth"]["getSession"]> | null = null;
+const currentSession = () => {
+  if (!sessionInFlight) {
+    const pending = createClient().auth.getSession();
+    sessionInFlight = pending;
+    void pending.finally(() => { if (sessionInFlight === pending) sessionInFlight = null; }).catch(() => undefined);
+  }
+  return sessionInFlight;
+};
 // Restrict completed response caching to read-only lightweight reference
 // data. Volatile business records and provider artifact URLs must be fresh;
 // duplicate concurrent requests are still coalesced for all ordinary reads.
@@ -117,6 +129,7 @@ const isCacheableRead = (path: string) => [
 function observeActor(userId: string | null) {
   if (activeActor === userId) return;
   activeActor = userId;
+  ++actorGeneration;
   clearReadCaches();
 }
 
@@ -174,10 +187,7 @@ export function getPssErrorDetails(error: unknown, fallback = "The request could
 /** Optional per-workspace actor pin; never forwarded as a request field. */
 export async function pssApi<T>(path: string, { expectedUserId, ...init }: RequestInit & { expectedUserId?: string } = {}): Promise<T> {
   initializeDataSync();
-  if (!sessionInFlight) {
-    sessionInFlight = createClient().auth.getSession().finally(() => { sessionInFlight = null; });
-  }
-  const { data: { session } } = await sessionInFlight;
+  const { data: { session } } = await currentSession();
   if (!session?.access_token) { observeActor(null); await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
   observeActor(session.user.id);
   init.signal?.throwIfAborted();
@@ -199,6 +209,8 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
     if (pending) return pending as Promise<T>;
   }
   const requestGeneration = readCacheGeneration;
+  const requestActorGeneration = actorGeneration;
+  const actorChanged = (id: string | undefined) => id !== session.user.id || actorGeneration !== requestActorGeneration;
   const request = (async () => {
   const controller = new AbortController();
   const callerAbort = () => controller.abort(init.signal?.reason);
@@ -226,20 +238,24 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
     // retry, and it prevents a normal session refresh from looking like logout.
     if (response.status === 401) {
       const latest = await createClient().auth.getSession();
-      if (latest.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+      if (actorChanged(latest.data.session?.user.id)) throw new Error("Your account changed. Reopen this workspace before continuing.");
       init.signal?.throwIfAborted();
       const refreshed = await createClient().auth.refreshSession();
       const refreshedToken = refreshed.data.session?.access_token;
-      if (refreshedToken && refreshed.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+      if (refreshedToken && actorChanged(refreshed.data.session?.user.id)) throw new Error("Your account changed. Reopen this workspace before continuing.");
       if (refreshedToken) response = await fetch(endpoint, { ...init, cache: "no-store", signal: controller.signal, headers: requestHeaders(refreshedToken) });
-      else { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } }); }
+      else {
+        const afterRefresh = await createClient().auth.getSession();
+        if ((afterRefresh.data.session && actorChanged(afterRefresh.data.session.user.id)) || actorGeneration !== requestActorGeneration) throw new Error("Your account changed. Reopen this workspace before continuing.");
+        await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } });
+      }
     }
     const payload = await response.json().catch((error) => {
       if (controller.signal.aborted) throw error;
       return null;
     }) as T & { ok?: boolean; error?: { message?: string; user_safe_message?: string } } | null;
     const current = await createClient().auth.getSession();
-    if (current.data.session?.user.id !== session.user.id || activeActor !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+    if (actorChanged(current.data.session?.user.id)) throw new Error("Your account changed. Reopen this workspace before continuing.");
     init.signal?.throwIfAborted();
     if (response.status === 401) { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, payload); }
     if (!response.ok) throw new PssApiError(payload?.error?.user_safe_message || payload?.error?.message || "The PSS API request failed.", response.status, payload);
@@ -280,9 +296,11 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
 }
 
 export async function pssApiFile(path: string): Promise<{ blob: Blob; contentType: string }> {
-  if (!sessionInFlight) sessionInFlight = createClient().auth.getSession().finally(() => { sessionInFlight = null; });
-  const { data: { session } } = await sessionInFlight;
-  if (!session?.access_token) { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
+  const { data: { session } } = await currentSession();
+  if (!session?.access_token) { observeActor(null); await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
+  observeActor(session.user.id);
+  const requestActorGeneration = actorGeneration;
+  const actorChanged = (id: string | undefined) => id !== session.user.id || actorGeneration !== requestActorGeneration;
   const baseUrl = process.env.NEXT_PUBLIC_PSS_API_URL;
   if (!baseUrl) throw new Error("PSS API is not configured.");
   const endpoint = `${baseUrl.replace(/\/$/, "")}${path}`;
@@ -292,12 +310,16 @@ export async function pssApiFile(path: string): Promise<{ blob: Blob; contentTyp
     const download = (accessToken: string) => fetch(endpoint, { cache: "no-store", signal: controller.signal, headers: { Authorization: `Bearer ${accessToken}` } });
     let response = await download(session.access_token);
     if (response.status === 401) {
+      const latest = await createClient().auth.getSession();
+      if (actorChanged(latest.data.session?.user.id)) throw new Error("Your account changed. Reopen this workspace before continuing.");
       const refreshed = await createClient().auth.refreshSession();
       const refreshedSession = refreshed.data.session;
-      if (refreshedSession?.access_token && refreshedSession.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+      if (refreshedSession?.access_token && actorChanged(refreshedSession.user.id)) throw new Error("Your account changed. Reopen this workspace before continuing.");
       if (refreshedSession?.access_token) response = await download(refreshedSession.access_token);
     }
     if (response.status === 401) {
+      const latest = await createClient().auth.getSession();
+      if ((latest.data.session && actorChanged(latest.data.session.user.id)) || actorGeneration !== requestActorGeneration) throw new Error("Your account changed. Reopen this workspace before continuing.");
       await expireAuthSession();
       throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } });
     }
@@ -314,7 +336,7 @@ export async function pssApiFile(path: string): Promise<{ blob: Blob; contentTyp
     const blob = await response.blob();
     if (!blob.size) throw new Error("The downloaded document is empty. Please try again.");
     const current = await createClient().auth.getSession();
-    if (current.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+    if (actorChanged(current.data.session?.user.id)) throw new Error("Your account changed. Reopen this workspace before continuing.");
     return { blob, contentType };
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw new Error("The document download timed out. Check the provider response and try again.");
