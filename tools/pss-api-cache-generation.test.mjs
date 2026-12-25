@@ -30,35 +30,35 @@ test("actual pssApi read generations reject late cache writes and pure fresh rea
   globalThis.fetch = async (url, init) => {
     records.push({ url, init });
     if (init.method === "POST") return response("committed");
-    if (init.cache === "no-store") return response("uncached");
+    assert.equal(init.cache, "no-store");
     readCount++;
     if (readCount === 1) return old.promise;
     if (readCount === 2) return fresh.promise;
-    throw Error("Duplicate stale read");
+    return response("uncached");
   };
   try {
-    const before = pssApi("/v1/tickets");
+    const before = pssApi("/v1/provider-capabilities");
     await tick();
-    await pssApi("/v1/tickets", { method: "POST", body: "{}" });
+    await pssApi("/v1/provider-capabilities", { method: "POST", body: "{}" });
     assert.deepEqual(emitted, ["pss-data-invalidated"]);
-    const after = pssApi("/v1/tickets");
+    const after = pssApi("/v1/provider-capabilities");
     await tick();
     old.resolve(response("old"));
     await before;
     // Before the newer read resolves, the old completion must neither cache
     // stale data nor delete the current deduplication entry.
-    const deduplicated = pssApi("/v1/tickets");
+    const deduplicated = pssApi("/v1/provider-capabilities");
     await tick();
     assert.equal(readCount, 2);
     fresh.resolve(response("fresh"));
     assert.equal((await after).value, "fresh");
     assert.equal((await deduplicated).value, "fresh");
-    assert.equal((await pssApi("/v1/tickets")).value, "fresh");
-    await pssApi("/v1/tickets", { cache: "no-store" });
+    assert.equal((await pssApi("/v1/provider-capabilities")).value, "fresh");
+    await pssApi("/v1/provider-capabilities", { cache: "no-store" });
     assert.deepEqual(emitted, ["pss-data-invalidated"]);
-    assert.equal(readCount, 2);
+    assert.equal(readCount, 3);
     assert.equal(records.length, 4);
-    await pssApi("/v1/tickets?refresh_provider=1");
+    await pssApi("/v1/provider-capabilities?refresh_provider=1");
     assert.deepEqual(emitted, ["pss-data-invalidated", "pss-data-invalidated"]);
   } finally {
     globalThis.window = saved.window; globalThis.sessionStorage = saved.sessionStorage; globalThis.BroadcastChannel = saved.BroadcastChannel; globalThis.fetch = saved.fetch;

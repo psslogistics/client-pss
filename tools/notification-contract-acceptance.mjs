@@ -3,6 +3,7 @@ import fs from "node:fs";
 
 const settings = fs.readFileSync("components/block/settings.tsx", "utf8");
 const notifications = fs.readFileSync("components/block/notificationsAlerts.tsx", "utf8");
+const helper = fs.readFileSync("lib/client-notifications.ts", "utf8");
 
 const settingsChecks = [
   ["settings reads persisted preferences", settings.includes('pssApi<{ data: { preferences?:') && settings.includes('"/v1/preferences"')],
@@ -12,10 +13,10 @@ const settingsChecks = [
 ];
 
 const notificationChecks = [
-  ["notifications load from the Worker", notifications.includes('pssApi<{ data: Array<Record<string, unknown>> }>("/v1/notifications")')],
-  ["notifications preserve server identifiers", notifications.includes("id: String(row.id)")],
+  ["notifications load from the Worker", notifications.includes('pssApi<NotificationResponse>(clientNotificationPageUrl(0)') && helper.includes('/v1/notifications?limit=')],
+  ["notifications preserve server identifiers", helper.includes("id: row.id")],
   ["single notification read state persists", notifications.includes('method: "PATCH"') && notifications.includes("is_read: true")],
-  ["mark-all-read updates every unread item", notifications.includes("Promise.all(unreadIds.map")],
+  ["mark-all-read updates every unread item", notifications.includes("void mark(unreadIds)") && helper.includes("Promise.allSettled") && helper.includes("offset += 4")],
   ["notification failures are surfaced", notifications.includes("Notifications could not be loaded")],
 ];
 

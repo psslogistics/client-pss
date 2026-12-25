@@ -1,7 +1,7 @@
 "use client";
 
 import Link, { useLinkStatus } from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { prefetchBookingDependencies } from "@/lib/booking-prefetch";
 import {
@@ -15,9 +15,10 @@ import {
 import { PssIcon } from "@/components/ui/icon";
 import { BrandLogo } from "@/components/ui/brand-logo";
 import type { IconName } from "@/lib/iconography";
-import { searchClientMaster, type ClientSearchResult } from "@/lib/master-search";
+import { searchClientMaster } from "@/lib/master-search";
+import { useClientMasterSearch } from "@/hooks/use-client-master-search";
 import { createClient } from "@/lib/supabase/client";
-import { pssApi } from "@/lib/pss-api";
+import { clearPssReadCaches, pssApi } from "@/lib/pss-api";
 
 type NavItem = { title: string; icon: IconName; href: string };
 type NavGroup = { title: string; description: string; items: NavItem[] };
@@ -91,72 +92,45 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<{ display_name: string | null; email: string | null; company_name?: string | null }>({ display_name: null, email: null });
   const supabase = useMemo(() => createClient(), []);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [shipmentSearchResults, setShipmentSearchResults] = useState<ClientSearchResult[]>([]);
-  const [shipmentSearchLoading, setShipmentSearchLoading] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const shipmentSearchRequest = useRef<Promise<void> | null>(null);
-  const shipmentSearchLoaded = useRef(false);
   const currentRoute = allRoutes.find((r) => r.href === pathname)?.title ?? "Dashboard";
-  const searchResults = useMemo(() => searchClientMaster(searchQuery, shipmentSearchResults), [searchQuery, shipmentSearchResults]);
-
-  const loadShipmentSearchResults = useCallback(() => {
-    if (shipmentSearchLoaded.current) return Promise.resolve();
-    if (shipmentSearchRequest.current) return shipmentSearchRequest.current;
-    setShipmentSearchLoading(true);
-    const request = pssApi<{ data: Array<Record<string, unknown>> }>("/v1/shipments?limit=20").then((result) => {
-      setShipmentSearchResults((result.data ?? []).map((row) => {
-        const id = String(row.id ?? "");
-        const trackingNumber = String(row.tracking_number ?? "").trim();
-        const providerReference = String(row.provider_reference ?? "").trim();
-        const lrReference = String(row.lr_number ?? "").trim();
-        const awbReference = String(row.master_awb ?? "").trim();
-        const pickupReference = String(row.pickup_reference ?? "").trim();
-        const providerBookingId = String(row.provider_booking_id ?? "").trim();
-        const providerPickupId = String(row.provider_pickup_id ?? "").trim();
-        const boxAwbs = String(row.box_awbs_json ?? "").trim();
-        const reference = lrReference || awbReference || pickupReference || trackingNumber || providerReference;
-        const destination = String(row.destination ?? "Not provided").trim();
-        return {
-          id: `shipment-${id}`,
-          type: "Shipment",
-          title: lrReference || "Shipment",
-          detail: `${reference ? `Reference ${reference} · ` : ""}${String(row.origin ?? "Not provided")} → ${destination}`,
-          href: `/dashboard/shipmentTracking?id=${encodeURIComponent(id)}`,
-          keywords: [id, trackingNumber, providerReference, lrReference, awbReference, pickupReference, providerBookingId, providerPickupId, boxAwbs, String(row.description ?? ""), String(row.client_id ?? "")].join(" "),
-        };
-      }));
-      shipmentSearchLoaded.current = true;
-    }).catch(() => {
-      shipmentSearchLoaded.current = false;
-    }).finally(() => {
-      shipmentSearchRequest.current = null;
-      setShipmentSearchLoading(false);
-    });
-    shipmentSearchRequest.current = request;
-    return request;
-  }, []);
+  const shipmentSearch = useClientMasterSearch(searchOpen, searchQuery);
+  const searchResults = useMemo(() => searchClientMaster(searchQuery, shipmentSearch.records), [searchQuery, shipmentSearch.records]);
 
   useEffect(() => {
     let cancelled = false;
+    let scheduled: number | undefined;
+    let inFlight = false;
     const syncUnreadCount = () => {
-      const path = pathname === "/dashboard" ? "/v1/dashboard/summary?view=overview" : "/v1/notifications";
-      void pssApi<{ data: Array<Record<string, unknown>> } | { data: { unread_notification_count?: number } }>(path).then((result) => {
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
+      const path = "/v1/notifications?view=unread_count";
+      void pssApi<{ data: { unread_notification_count?: number } | Array<Record<string, unknown>> }>(path, { cache: "no-store" }).then((result) => {
         if (cancelled) return;
-        const overviewCount = !Array.isArray(result.data) ? Number(result.data?.unread_notification_count ?? 0) : result.data.filter((item) => !Boolean(item.is_read)).length;
-        setUnreadCount(overviewCount);
-      }).catch(() => undefined);
+        // Compatibility with the legacy endpoint when the Worker is not
+        // yet updated: array means recent items, never claim a full count.
+        const count = Array.isArray(result.data) ? result.data.filter(item => item.is_read !== true && item.is_read !== 1).length : result.data?.unread_notification_count;
+        if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) setUnreadCount(count);
+      }).catch(() => undefined).finally(() => { inFlight = false; });
+    };
+    const scheduleUnread = () => {
+      if (scheduled !== undefined) window.clearTimeout(scheduled);
+      scheduled = window.setTimeout(syncUnreadCount, 400);
     };
     const initialTimer = window.setTimeout(syncUnreadCount, 700);
     const timer = window.setInterval(syncUnreadCount, 60000);
-    window.addEventListener("pss-notifications-updated", syncUnreadCount);
+    window.addEventListener("pss-notifications-updated", scheduleUnread);
+    document.addEventListener("visibilitychange", scheduleUnread);
     return () => {
       cancelled = true;
-      if (initialTimer !== undefined) window.clearTimeout(initialTimer);
+      window.clearTimeout(initialTimer);
+      if (scheduled !== undefined) window.clearTimeout(scheduled);
       window.clearInterval(timer);
-      window.removeEventListener("pss-notifications-updated", syncUnreadCount);
+      window.removeEventListener("pss-notifications-updated", scheduleUnread);
+      document.removeEventListener("visibilitychange", scheduleUnread);
     };
-  }, [pathname]);
+  }, []);
 
   useEffect(() => {
     const handleAuthExpired = () => {
@@ -166,12 +140,6 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
     window.addEventListener("pss-auth-expired", handleAuthExpired);
     return () => window.removeEventListener("pss-auth-expired", handleAuthExpired);
   }, [router]);
-
-  useEffect(() => {
-    if (!searchQuery.trim() || shipmentSearchLoaded.current) return;
-    const retryTimer = window.setTimeout(() => { void loadShipmentSearchResults(); }, 0);
-    return () => window.clearTimeout(retryTimer);
-  }, [loadShipmentSearchResults, searchQuery]);
 
   useEffect(() => {
     const saved = localStorage.getItem("pss-theme");
@@ -199,8 +167,8 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); setSearchOpen((v) => !v); }
-      if (e.key === "Escape") setSearchOpen(false);
+      if (e.key === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); setSearchQuery(""); setSearchOpen((v) => !v); }
+      if (e.key === "Escape") { setSearchOpen(false); setSearchQuery(""); }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
@@ -228,7 +196,8 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
     };
     const initialTimer = window.setTimeout(() => void loadProfile(), 700);
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "INITIAL_SESSION") void loadProfile();
+      if (event === "SIGNED_OUT") { clearPssReadCaches(); setUnreadCount(0); setSearchQuery(""); setSearchOpen(false); setProfile({ display_name: null, email: null }); }
+      if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "INITIAL_SESSION") window.setTimeout(() => { if (active) void loadProfile(); }, 0);
     });
     return () => {
       active = false;
@@ -254,7 +223,7 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
                 <Link href="/dashboard/userSettings" onClick={() => setMenuOpen(false)} className="flex items-center gap-2.5 px-3 py-2 text-sm hover:bg-accent rounded-md mx-1 transition-colors">
                   <Settings className="size-4 opacity-60" />Settings
                 </Link>
-                <button type="button" onClick={async () => { setMenuOpen(false); await supabase.auth.signOut({ scope: "global" }); router.push("/sign-in"); }} className="flex w-[calc(100%-0.5rem)] items-center gap-2.5 rounded-md px-3 py-2 text-left text-sm text-destructive hover:bg-destructive/10 mx-1">
+                <button type="button" onClick={async () => { setMenuOpen(false); clearPssReadCaches(); await supabase.auth.signOut({ scope: "global" }); router.push("/sign-in"); }} className="flex w-[calc(100%-0.5rem)] items-center gap-2.5 rounded-md px-3 py-2 text-left text-sm text-destructive hover:bg-destructive/10 mx-1">
                   <span aria-hidden="true">↪</span>Sign out
                 </button>
               </div>
@@ -326,16 +295,19 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
 
         {/* Search Overlay */}
       {searchOpen && (
-          <div className="fixed inset-0 z-50 flex animate-in fade-in duration-150 items-start justify-center pt-[20vh] motion-reduce:animate-none" onClick={() => setSearchOpen(false)}>
+          <div className="fixed inset-0 z-50 flex animate-in fade-in duration-150 items-start justify-center pt-[20vh] motion-reduce:animate-none" onClick={() => { setSearchOpen(false); setSearchQuery(""); }}>
             <div className="absolute inset-0 bg-background/60 backdrop-blur-sm" />
             <div className="relative w-full max-w-lg mx-4 animate-in fade-in zoom-in-95 duration-150 bg-popover border border-border rounded-xl shadow-2xl motion-reduce:animate-none" onClick={(e) => e.stopPropagation()}>
               <div className="flex items-center gap-3 px-4 h-12 border-b border-border/60">
                 <Search className="size-[18px] opacity-40 shrink-0" />
-                <input ref={searchRef} type="text" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search shipments, invoices, pickups..." className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/60" />
+                <input ref={searchRef} type="text" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} aria-label="Search shipments and workspace pages" maxLength={120} placeholder="Shipment, invoice, pickup references..." className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/60" />
                 <kbd className="hidden sm:inline-flex h-5 items-center justify-center gap-0.5 px-1.5 text-[10px] font-medium text-muted-foreground leading-none"><span className="text-[10px]">ESC</span></kbd>
               </div>
               <div className="max-h-80 overflow-y-auto p-2">
-                {!searchQuery.trim() ? <p className="p-4 text-center text-xs text-muted-foreground">Search across shipments, invoices, pickups, and pages.</p> : shipmentSearchLoading && !searchResults.length ? <p className="p-4 text-center text-xs text-muted-foreground">Searching shipments...</p> : searchResults.length ? searchResults.map((result) => <Link key={result.id} href={result.href} onClick={() => { setSearchOpen(false); setSearchQuery(""); }} className="flex items-start gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-accent"><Search className="mt-0.5 size-4 shrink-0 text-primary" /><span className="min-w-0"><span className="flex items-center gap-2 text-xs font-semibold"><span className="truncate">{result.title}</span><span className="rounded-full bg-muted px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground">{result.type}</span></span><span className="mt-0.5 block truncate text-[10px] text-muted-foreground">{result.detail}</span></span></Link>) : <p className="p-4 text-center text-xs text-muted-foreground">No matching company records or pages.</p>}
+                {shipmentSearch.loading && <p role="status" className="p-3 text-xs text-muted-foreground">Searching shipment records…</p>}
+                {shipmentSearch.error && <div role="alert" className="p-3 text-xs text-destructive">{shipmentSearch.error} <button type="button" onClick={shipmentSearch.retry} className="underline">Retry</button></div>}
+                {!searchQuery.trim() ? <p className="p-4 text-center text-xs text-muted-foreground">Search shipment references, linked invoice or pickup references, and workspace pages.</p> : searchResults.length ? searchResults.map((result) => <Link key={result.id} href={result.href} onClick={() => { setSearchOpen(false); setSearchQuery(""); }} className="flex items-start gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-accent"><Search className="mt-0.5 size-4 shrink-0 text-primary" /><span className="min-w-0"><span className="flex items-center gap-2 text-xs font-semibold"><span className="truncate">{result.title}</span><span className="rounded-full bg-muted px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground">{result.type}</span></span><span className="mt-0.5 block truncate text-[10px] text-muted-foreground">{result.detail}</span></span></Link>) : !shipmentSearch.loading && !shipmentSearch.error ? <p className="p-4 text-center text-xs text-muted-foreground">{searchQuery.trim().length < 2 ? "Enter at least two characters to search shipments." : "No matching shipment references or pages."}</p> : null}
+                {shipmentSearch.limited && <p className="p-3 text-xs text-muted-foreground">Showing up to 12 matches. Refine the query to find a specific shipment.</p>}
               </div>
             </div>
           </div>

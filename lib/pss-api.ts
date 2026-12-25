@@ -5,13 +5,35 @@ const READ_TIMEOUT_MS = 15_000;
 const MUTATION_TIMEOUT_MS = 45_000;
 const FILE_TIMEOUT_MS = 45_000;
 const LABEL_TIMEOUT_MS = 45_000;
-// Keep the last authenticated read available across route reloads for a short
-// window. The key includes the Supabase user id, and mutations clear the
-// in-memory cache; an explicit browser refresh uses cache: "no-store".
-const SESSION_CACHE_TTL_MS = 60_000;
-const STALE_SESSION_CACHE_TTL_MS = 120_000;
-const MAX_SESSION_CACHE_BYTES = 1_500_000;
-const getCache = new Map<string, { expiresAt: number; value: unknown }>();
+// Keep authenticated reads in short-lived, bounded memory only. Never leave
+// dashboard, finance, shipment or report payloads in browser storage.
+const MAX_CACHE_ENTRIES = 64;
+const MAX_CACHE_BYTES = 2_000_000;
+const MAX_CACHE_ENTRY_BYTES = 250_000;
+const getCache = new Map<string, { expiresAt: number; value: unknown; bytes: number }>();
+let cacheBytes = 0;
+let activeActor: string | null = null;
+const evictCache = (key: string) => {
+  const entry = getCache.get(key);
+  if (entry) cacheBytes -= entry.bytes;
+  getCache.delete(key);
+};
+const cacheRead = (key: string, value: unknown) => {
+  const now = Date.now();
+  for (const [entryKey, entry] of getCache) if (entry.expiresAt <= now) evictCache(entryKey);
+  // JSON is the decoded response format. UTF-8 sizing conservatively bounds
+  // large, arbitrary search/report data rather than counting entries alone.
+  const bytes = new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  if (bytes > MAX_CACHE_ENTRY_BYTES) return;
+  evictCache(key);
+  while (getCache.size >= MAX_CACHE_ENTRIES || cacheBytes + bytes > MAX_CACHE_BYTES) {
+    const oldest = getCache.keys().next().value;
+    if (!oldest) break;
+    evictCache(oldest);
+  }
+  getCache.set(key, { expiresAt: now + GET_CACHE_TTL_MS, value, bytes });
+  cacheBytes += bytes;
+};
 const getInFlight = new Map<string, Promise<unknown>>();
 let authExpiryInFlight: Promise<void> | null = null;
 let readCacheGeneration = 0;
@@ -23,6 +45,7 @@ let dataSyncInitialized = false;
 const clearReadCaches = () => {
   ++readCacheGeneration;
   getCache.clear();
+  cacheBytes = 0;
   getInFlight.clear();
   if (typeof window !== "undefined") {
     try {
@@ -84,8 +107,18 @@ const expireAuthSession = () => {
   return authExpiryInFlight;
 };
 let sessionInFlight: ReturnType<ReturnType<typeof createClient>["auth"]["getSession"]> | null = null;
-const isSessionCachedRead = (path: string) => path.startsWith("/v1/dashboard/summary") || path.startsWith("/v1/reports/client-complete") || path === "/v1/provider-capabilities" || path === "/v1/provider-account-policies" || path === "/v1/client-courier-capabilities";
-const sessionKey = (userId: string, path: string) => `pss-api:${userId}:${path}`;
+// Restrict completed response caching to read-only lightweight reference
+// data. Volatile business records and provider artifact URLs must be fresh;
+// duplicate concurrent requests are still coalesced for all ordinary reads.
+const isCacheableRead = (path: string) => [
+  "/v1/provider-capabilities", "/v1/provider-account-policies",
+  "/v1/client-courier-capabilities",
+].includes(path);
+function observeActor(userId: string | null) {
+  if (activeActor === userId) return;
+  activeActor = userId;
+  clearReadCaches();
+}
 
 export class PssApiError extends Error {
   readonly status: number;
@@ -145,27 +178,22 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
     sessionInFlight = createClient().auth.getSession().finally(() => { sessionInFlight = null; });
   }
   const { data: { session } } = await sessionInFlight;
-  if (!session?.access_token) { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
+  if (!session?.access_token) { observeActor(null); await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
+  observeActor(session.user.id);
+  init.signal?.throwIfAborted();
   if (expectedUserId && session.user.id !== expectedUserId) throw new Error("Your account changed. Reopen this workspace before continuing.");
   const baseUrl = process.env.NEXT_PUBLIC_PSS_API_URL;
   if (!baseUrl) throw new Error("PSS API is not configured.");
   const mutating = ["POST", "PUT", "PATCH", "DELETE"].includes((init.method ?? "GET").toUpperCase());
   const providerRefresh = !mutating && path.includes("refresh_provider=1");
-  const bypassCache = !mutating && init.cache === "no-store";
+  const bypassCache = !mutating && (init.cache === "no-store" || Boolean(init.signal));
+  const sharedRead = !mutating && !providerRefresh && !bypassCache;
   const cacheKey = `${session.user.id}:${path}`;
-  let staleValue: T | undefined;
-  if (!mutating && !providerRefresh && !bypassCache) {
-    const cached = getCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached.value as T;
-    if (isSessionCachedRead(path)) {
-      try {
-        const stored = JSON.parse(sessionStorage.getItem(sessionKey(session.user.id, path)) ?? "null") as { expiresAt?: number; value?: T } | null;
-        if (stored?.expiresAt && stored.expiresAt > Date.now() && stored.value !== undefined) {
-          getCache.set(cacheKey, { expiresAt: stored.expiresAt, value: stored.value });
-          return stored.value;
-        }
-        if (stored?.expiresAt && stored.value !== undefined && Date.now() - stored.expiresAt <= STALE_SESSION_CACHE_TTL_MS) staleValue = stored.value;
-      } catch { /* session storage is an optional acceleration layer */ }
+  if (sharedRead) {
+    if (isCacheableRead(path)) {
+      const cached = getCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) return cached.value as T;
+      if (cached) evictCache(cacheKey);
     }
     const pending = getInFlight.get(cacheKey);
     if (pending) return pending as Promise<T>;
@@ -173,6 +201,9 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
   const requestGeneration = readCacheGeneration;
   const request = (async () => {
   const controller = new AbortController();
+  const callerAbort = () => controller.abort(init.signal?.reason);
+  if (init.signal?.aborted) callerAbort();
+  else init.signal?.addEventListener("abort", callerAbort, { once: true });
   const labelArtifactRequest = !mutating && /^\/v1\/shipments\/[^/]+\/(?:label|sticker)(?:\?|$)/.test(path);
   const timeout = globalThis.setTimeout(() => controller.abort(), labelArtifactRequest ? LABEL_TIMEOUT_MS : mutating ? MUTATION_TIMEOUT_MS : READ_TIMEOUT_MS);
   try {
@@ -188,19 +219,28 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
       if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
       return headers;
     };
-    let response = await fetch(endpoint, { ...init, cache: providerRefresh ? "no-store" : init.cache, signal: controller.signal, headers: requestHeaders(session.access_token) });
+    let response = await fetch(endpoint, { ...init, cache: "no-store", signal: controller.signal, headers: requestHeaders(session.access_token) });
     // A token can expire between getSession() and the route request. Refresh
     // once and retry the same request before surfacing an auth failure. This
     // is safe for mutations because the idempotency key is stable for the
     // retry, and it prevents a normal session refresh from looking like logout.
     if (response.status === 401) {
+      const latest = await createClient().auth.getSession();
+      if (latest.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+      init.signal?.throwIfAborted();
       const refreshed = await createClient().auth.refreshSession();
       const refreshedToken = refreshed.data.session?.access_token;
       if (refreshedToken && refreshed.data.session?.user.id !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
-      if (refreshedToken) response = await fetch(endpoint, { ...init, cache: providerRefresh ? "no-store" : init.cache, signal: controller.signal, headers: requestHeaders(refreshedToken) });
+      if (refreshedToken) response = await fetch(endpoint, { ...init, cache: "no-store", signal: controller.signal, headers: requestHeaders(refreshedToken) });
       else { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, { error: { category: "auth", user_safe_message: "Your session has expired. Please sign in again." } }); }
     }
-    const payload = await response.json().catch(() => null) as T & { ok?: boolean; error?: { message?: string; user_safe_message?: string } } | null;
+    const payload = await response.json().catch((error) => {
+      if (controller.signal.aborted) throw error;
+      return null;
+    }) as T & { ok?: boolean; error?: { message?: string; user_safe_message?: string } } | null;
+    const current = await createClient().auth.getSession();
+    if (current.data.session?.user.id !== session.user.id || activeActor !== session.user.id) throw new Error("Your account changed. Reopen this workspace before continuing.");
+    init.signal?.throwIfAborted();
     if (response.status === 401) { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, payload); }
     if (!response.ok) throw new PssApiError(payload?.error?.user_safe_message || payload?.error?.message || "The PSS API request failed.", response.status, payload);
     // Every authenticated Worker JSON success, including pending/202, has
@@ -211,12 +251,8 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
       const message = mutating ? "The server response did not confirm this operation. Refresh and check the existing record before retrying." : "The server did not return a valid response. Please refresh and try again.";
       throw new PssApiError(message, 502, { error: { category: "server", user_safe_message: message, retryable: !mutating } });
     }
-    if (!mutating && !providerRefresh && !bypassCache && requestGeneration === readCacheGeneration) {
-      const expiresAt = Date.now() + GET_CACHE_TTL_MS;
-      getCache.set(cacheKey, { expiresAt, value: payload });
-      if (isSessionCachedRead(path)) {
-        try { const serialized = JSON.stringify({ expiresAt: Date.now() + SESSION_CACHE_TTL_MS, value: payload }); if (serialized.length <= MAX_SESSION_CACHE_BYTES) sessionStorage.setItem(sessionKey(session.user.id, path), serialized); } catch { /* ignore quota or privacy-mode failures */ }
-      }
+    if (sharedRead && isCacheableRead(path) && requestGeneration === readCacheGeneration) {
+      cacheRead(cacheKey, payload);
     } else if (mutating || providerRefresh) {
       // A fresh ordinary GET is read-only. Broadcasting on cache bypass caused
       // data-sync subscribers to reload each other indefinitely.
@@ -224,23 +260,21 @@ export async function pssApi<T>(path: string, { expectedUserId, ...init }: Reque
     }
     return payload;
   } catch (caught) {
+    if (init.signal?.aborted) init.signal.throwIfAborted();
     if (caught instanceof DOMException && caught.name === "AbortError") throw new Error("The request took too long. Please try again.");
     throw caught;
-  } finally { globalThis.clearTimeout(timeout); }
+  } finally {
+    globalThis.clearTimeout(timeout);
+    init.signal?.removeEventListener("abort", callerAbort);
+  }
   })();
-  if (!mutating && !bypassCache) {
+  if (sharedRead) {
     getInFlight.set(cacheKey, request);
     void request.finally(() => {
       // An invalidation may have started a new request for the same key while
       // this older request was still running. Never remove its replacement.
       if (getInFlight.get(cacheKey) === request) getInFlight.delete(cacheKey);
     }).catch(() => undefined);
-  }
-  if (staleValue !== undefined) {
-    void request.catch(() => undefined);
-    // Expired session data remains useful during a provider/network outage,
-    // but consumers must be able to distinguish it from a fresh response.
-    return (staleValue && typeof staleValue === "object" ? { ...(staleValue as Record<string, unknown>), stale_data: true } : staleValue) as T;
   }
   return request;
 }

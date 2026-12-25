@@ -50,3 +50,30 @@ export function searchClientMaster(query: string, records: ClientSearchResult[] 
     .slice(0, 12)
     .map(({ result }) => result);
 }
+
+export const normalizeClientMasterSearch = (query: string) => query.trim().slice(0, 120);
+export const clientMasterSearchUrl = (query: string) => "/v1/shipments?" + new URLSearchParams({
+  view: "client_register", limit: "20", offset: "0", search: normalizeClientMasterSearch(query),
+});
+export function clientMasterSearchRows(rows: unknown, query: string): ClientSearchResult[] {
+  if (!Array.isArray(rows)) throw new Error("Shipment search returned an invalid result.");
+  const seen = new Set<string>();
+  return rows.map((raw) => {
+    if (!raw || typeof raw !== "object") throw new Error("Shipment search returned an invalid record.");
+    const row = raw as Record<string, unknown>;
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id || seen.has(id)) throw new Error("Shipment search returned an invalid reference.");
+    seen.add(id);
+    const ref = ["lr_number", "master_awb", "tracking_number", "pickup_reference", "pss_reference", "provider_reference"].map(key => String(row[key] ?? "").trim()).find(Boolean);
+    // The server's scoped literal search may match structured fields such
+    // as address names and pickup references. Do not discard server matches
+    // simply because the visible display label does not contain the query.
+    const invoice = String(row.invoice_number ?? "").trim();
+    return {
+      id: "shipment-" + id, type: "Shipment" as const, title: ref || "Shipment",
+      detail: [invoice ? "Invoice " + invoice : "", String(row.origin ?? "Not provided") + " → " + String(row.destination ?? "Not provided")].filter(Boolean).join(" · "),
+      href: "/dashboard/shipmentTracking?id=" + encodeURIComponent(id),
+      keywords: [query, id, ref, invoice, row.provider_booking_id, row.provider_pickup_id, row.box_awbs_json].join(" "),
+    };
+  });
+}
