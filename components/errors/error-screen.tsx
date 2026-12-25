@@ -66,7 +66,7 @@ export function ErrorScreen({ statusCode, title, description, requestId, retry, 
             </div>
           </aside>
         </div>
-        <div style={{ borderTop: "3px solid #111111", padding: "12px 18px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 10, letterSpacing: ".1em", fontWeight: 800 }}>NO STACK TRACE EXPOSED / TECHNICAL DETAILS LOGGED SERVER-SIDE</div>
+        <div style={{ borderTop: "3px solid #111111", padding: "12px 18px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 10, letterSpacing: ".1em", fontWeight: 800 }}>NO STACK TRACE EXPOSED / SHARE THE REFERENCE WITH SUPPORT</div>
       </section>
       <style>{`@media (max-width: 700px) { section > div:nth-child(2) { grid-template-columns: 1fr !important; } section > div:nth-child(2) > div:first-child { border-right: 0 !important; border-bottom: 3px solid #111111; } }`}</style>
     </main>

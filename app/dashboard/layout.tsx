@@ -145,7 +145,8 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
   }, [router]);
 
   useEffect(() => {
-    const saved = localStorage.getItem("pss-theme");
+    let saved: string | null = null;
+    try { saved = localStorage.getItem("pss-theme"); } catch { /* Storage may be disabled by browser privacy settings. */ }
     const next = saved === "dark" || saved === "light" ? saved : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
     document.documentElement.classList.toggle("dark", next === "dark");
     const timer = window.setTimeout(() => { setTheme(next); setThemeReady(true); }, 0);
@@ -157,7 +158,7 @@ function SidebarInner({ children }: { children: React.ReactNode }) {
     setTheme(next);
     document.documentElement.classList.add("theme-transition");
     document.documentElement.classList.toggle("dark", next === "dark");
-    localStorage.setItem("pss-theme", next);
+    try { localStorage.setItem("pss-theme", next); } catch { /* Theme remains usable for this tab. */ }
     window.setTimeout(() => document.documentElement.classList.remove("theme-transition"), 450);
   };
 

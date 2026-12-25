@@ -1,4 +1,3 @@
-import { PDFDocument } from "pdf-lib";
 import type { LabelSize } from "@/lib/label-contract";
 
 export type ArtifactEntry = { value: string; contentType: string };
@@ -22,7 +21,10 @@ export const printableAssetCount = async (entries: ArtifactEntry[]) => {
   for (const entry of entries) {
     const bytes = Uint8Array.from(atob(entry.value.replace(/^data:[^;]+;base64,/, "")), (character) => character.charCodeAt(0));
     const entryType = entry.contentType.toLowerCase().split(";", 1)[0].trim();
-    if (entryType === "application/pdf") count += (await PDFDocument.load(bytes)).getPageCount();
+    if (entryType === "application/pdf") {
+      const { PDFDocument } = await import("pdf-lib");
+      count += (await PDFDocument.load(bytes)).getPageCount();
+    }
     else if (entryType === "image/png" || entryType === "image/jpeg") count += 1;
   }
   return count;
@@ -44,6 +46,7 @@ const sheetSlot = (size: LabelSize, index: number) => {
 };
 
 export const composeAssetsToA4 = async (size: LabelSize, entries: ArtifactEntry[]) => {
+  const { PDFDocument } = await import("pdf-lib");
   const pdf = await PDFDocument.create();
   const layout = sheetLayouts[size];
   const capacity = layout.columns * layout.rows;
