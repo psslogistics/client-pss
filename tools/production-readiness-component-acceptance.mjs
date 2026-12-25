@@ -109,3 +109,37 @@ assert.deepEqual(mounts,["old","older-known-id"]);assert.deepEqual(unmounts,["ol
 assert.match(rendered(),/older-known-id/);
 await act(async()=>view.unmount());
 console.log("Tracking route actual wrapper: changing the same route's id remounts exact shipment passed");
+
+// Actual tracking-pane behavior, not just the wrapper, with synthetic exact
+// shipment reads and an inert provider tracking response.
+let metadataRow;
+const trackingRow = {
+ id:"fixture-shipment",pss_reference:"PSS-FIXTURE",lr_number:"LR-SYNTHETIC-LONG-REFERENCE",provider:"delhivery",status:"in_transit",provider_sync_status:"synced",origin:"Noida",destination:"Dehradun",consignor:"Synthetic sender",consignee:"Synthetic recipient",total_weight_kg:20,created_at:"2026-12-24T00:00:00Z",updated_at:"2026-12-25T00:00:00Z",tracking_events:[{status:"in_transit",location:"Noida",description:"Synthetic",event_time:"2026-12-25T00:00:00Z"}]
+};
+const RealPane=load("../components/block/delhiveryTrackingPane.tsx",{
+  "next/navigation":{useRouter:()=>({push(){}})},
+  "lucide-react":icons,"@/lib/utils":{cn:(...x)=>x.filter(Boolean).join(" ")},
+  "@/lib/date-format":{formatDate:x=>String(x).slice(0,10),formatDateTime:x=>String(x)},
+  "@/lib/pss-api":{pssApi:async(url)=>url.endsWith("/documents")?{data:[]}:url.endsWith("/tracking")?{data:trackingRow.tracking_events,provider_status:"not_requested"}:{data:{...trackingRow,...metadataRow}},getPssErrorDetails:e=>({message:e.message}),pssApiFile:async()=>{throw Error("No files in fixture")}},
+  "@/lib/recorded-shipment-weight":await import("../lib/recorded-shipment-weight.ts"),
+  "@/lib/tracking-metadata":await import("../lib/tracking-metadata.ts"),
+  "@/lib/shipment-identity":await import("../lib/shipment-identity.ts"),
+  "@/lib/document-classification":await import("../lib/document-classification.ts"),
+  "@/lib/merge-pdf":{mergeProviderPdfs:async()=>{throw Error("No artifact generation in fixture")}},
+  "@/components/ui/skeleton":{SkeletonProvider:({children})=>children},
+  "@/components/block/delhiveryLabelMenu":{DelhiveryLabelMenu:()=>null}
+}).default;
+for(const [fields,service,payment] of [[{},"Service type unknown","Payment unknown"],[{product_type:"B2B",payment_mode:"cod"},"B2B","COD"],[{shipment_type:"B2C",payment_mode:"Pre-Paid"},"B2C","Prepaid"],[{service_type:"surface",payment_mode:"unexpected"},"Service type unknown","Payment unknown"]]){
+ metadataRow=fields;
+ await act(async()=>{view=Renderer.create(React.createElement(RealPane,{initialShipmentId:"fixture-shipment"}))});
+ await flush(30);
+ assert.ok(rendered().includes(service));
+ assert.ok(rendered().includes(payment));
+ assert.ok(!rendered().includes("BTC"));
+ const identifier=view.root.findAllByType("p").find(n=>n.props.title===trackingRow.lr_number);
+ assert.ok(identifier);
+ assert.match(identifier.props.className,/overflow-wrap:anywhere/);
+ assert.doesNotMatch(identifier.props.className,/truncate/);
+ await act(async()=>view.unmount());
+}
+console.log("Actual tracking pane: explicit service/payment/unknown and full identifiers passed 4/4");

@@ -30,7 +30,8 @@ const addressName=()=>"",addressText=()=>"",parseBoxAwbs=()=>[],recordedWeightLa
 const customerEventTitle=s=>String(s),customerEventDescription=(_s,d)=>String(d);
 `;
 const mapModule={exports:{}};
-const mapCompiled=ts.transpileModule(stubs+source.slice(mapStart,mapEnd)+"\nexport {mapShipment,statusLabel};",{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020},fileName:"map.ts"}).outputText;
+const metadataSource=await readFile(new URL("../lib/tracking-metadata.ts",import.meta.url),"utf8");
+const mapCompiled=ts.transpileModule(metadataSource+stubs+source.slice(mapStart,mapEnd)+"\nexport {mapShipment,statusLabel};",{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020},fileName:"map.ts"}).outputText;
 new Function("require","module","exports",mapCompiled)(req,mapModule,mapModule.exports);
 const {mapShipment,statusLabel}=mapModule.exports;
 test("actual Trackon map and status label use the stored AWB, not a stale LR or pickup ID",()=>{
