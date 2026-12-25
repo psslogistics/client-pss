@@ -19,6 +19,7 @@ export async function GET(request: Request) {
   const next = safeNextPath(url.searchParams.get('next'));
   const flowId = url.searchParams.get('sb_flow_id');
   const response = NextResponse.redirect(new URL(next, url.origin));
+  response.headers.set('Cache-Control', 'private, no-store');
   const resetRequested = next === '/reset-password';
   const secure = url.protocol === 'https:' || process.env.NODE_ENV === 'production';
   if (code) {
@@ -37,6 +38,7 @@ export async function GET(request: Request) {
   }
   if (resetRequested) {
     const invalid = NextResponse.redirect(new URL('/reset-password?error=reset-link-required', url.origin));
+    invalid.headers.set('Cache-Control', 'private, no-store');
     invalid.cookies.set(recoveryCookieName, '', recoveryCookieOptions(secure, 0));
     return invalid;
   }
